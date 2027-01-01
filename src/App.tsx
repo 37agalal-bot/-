@@ -435,14 +435,16 @@ function MainApp() {
     salt: string,
     plainPassword?: string
   ) => {
-    const customer = customers.find(c => c.id === customerId);
+    const cleanUsername = username.trim().toLowerCase();
+    const customer = await storageService.getCustomerById(customerId);
     if (!customer) return;
 
-    let user = users.find(u => u.customerId === customerId);
+    const latestUsers = await storageService.getUsers();
+    let user = latestUsers.find(u => u.customerId === customerId);
     if (!user) {
       user = {
-        id: 'usr_c_' + Date.now(),
-        username,
+        id: 'usr_c_' + customerId,
+        username: cleanUsername,
         passwordHash,
         salt,
         role: 'customer',
@@ -453,22 +455,29 @@ function MainApp() {
         status: customer.status || 'active',
       };
     } else {
-      user.username = username;
-      user.passwordHash = passwordHash;
-      user.salt = salt;
-      user.status = customer.status || 'active';
+      user = {
+        ...user,
+        username: cleanUsername,
+        passwordHash,
+        salt,
+        name: customer.name,
+        status: customer.status || 'active',
+      };
     }
 
     await storageService.saveUser(user);
-    customer.hasLoginAccount = true;
-    customer.username = username;
-    customer.passwordHash = passwordHash;
-    customer.salt = salt;
-    if (plainPassword) {
-      customer.plainPasswordPreview = plainPassword;
-    }
+
+    const updatedCustomer: Customer = {
+      ...customer,
+      hasLoginAccount: true,
+      username: cleanUsername,
+      passwordHash,
+      salt,
+      ...(plainPassword ? { plainPasswordPreview: plainPassword } : {}),
+      updatedAt: new Date().toISOString(),
+    };
     if (currentUser) {
-      await storageService.saveCustomer(customer, currentUser.id, currentUser.name);
+      await storageService.saveCustomer(updatedCustomer, currentUser.id, currentUser.name);
     }
 
     await refreshAllData();

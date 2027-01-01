@@ -194,15 +194,118 @@ class ProductionStorageService implements IStorageService {
     return adminUser;
   }
 
+  private syncCustomerUserRecord(customer: Customer): void {
+    const cleanUsername = customer.username?.trim().toLowerCase();
+    if (!cleanUsername || !customer.passwordHash || !customer.salt) {
+      return;
+    }
+
+    const users = this.getItem<User[]>(STORAGE_KEYS.USERS, []);
+    const existingIdx = users.findIndex(u => u.customerId === customer.id);
+
+    // Prevent colliding with an unrelated admin or another customer's username
+    const conflictingUser = users.find(
+      u => u.username.trim().toLowerCase() === cleanUsername && u.customerId !== customer.id
+    );
+    if (conflictingUser) {
+      return;
+    }
+
+    if (existingIdx >= 0) {
+      users[existingIdx] = {
+        ...users[existingIdx],
+        username: cleanUsername,
+        passwordHash: customer.passwordHash,
+        salt: customer.salt,
+        name: customer.name,
+        status: customer.status || 'active',
+        role: 'customer',
+        customerId: customer.id,
+      };
+    } else {
+      users.push({
+        id: 'usr_c_' + customer.id,
+        username: cleanUsername,
+        passwordHash: customer.passwordHash,
+        salt: customer.salt,
+        role: 'customer',
+        customerId: customer.id,
+        name: customer.name,
+        createdAt: customer.createdAt || new Date().toISOString(),
+        mustChangePassword: false,
+        status: customer.status || 'active',
+      });
+    }
+
+    this.setItem(STORAGE_KEYS.USERS, users);
+  }
+
+  private repairOrphanedCustomerUsers(): void {
+    const customers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
+    const users = this.getItem<User[]>(STORAGE_KEYS.USERS, []);
+    let changed = false;
+
+    for (const cust of customers) {
+      const cleanUsername = cust.username?.trim().toLowerCase();
+      if (!cleanUsername || !cust.passwordHash || !cust.salt) continue;
+
+      const existingIdx = users.findIndex(u => u.customerId === cust.id);
+      const conflict = users.find(
+        u => u.username.trim().toLowerCase() === cleanUsername && u.customerId !== cust.id
+      );
+      if (conflict) continue;
+
+      if (existingIdx >= 0) {
+        const u = users[existingIdx];
+        if (
+          u.username.trim().toLowerCase() !== cleanUsername ||
+          u.passwordHash !== cust.passwordHash ||
+          u.salt !== cust.salt ||
+          u.name !== cust.name ||
+          u.status !== (cust.status || 'active')
+        ) {
+          users[existingIdx] = {
+            ...u,
+            username: cleanUsername,
+            passwordHash: cust.passwordHash,
+            salt: cust.salt,
+            name: cust.name,
+            status: cust.status || 'active',
+          };
+          changed = true;
+        }
+      } else {
+        users.push({
+          id: 'usr_c_' + cust.id,
+          username: cleanUsername,
+          passwordHash: cust.passwordHash,
+          salt: cust.salt,
+          role: 'customer',
+          customerId: cust.id,
+          name: cust.name,
+          createdAt: cust.createdAt || new Date().toISOString(),
+          mustChangePassword: false,
+          status: cust.status || 'active',
+        });
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.setItem(STORAGE_KEYS.USERS, users);
+    }
+  }
+
   // --- USERS ---
   public async getUsers(): Promise<User[]> {
+    this.repairOrphanedCustomerUsers();
     return this.getItem<User[]>(STORAGE_KEYS.USERS, []);
   }
 
   public async getUserByUsername(username: string): Promise<User | null> {
     const users = await this.getUsers();
     const clean = username.trim().toLowerCase();
-    return users.find(u => u.username.toLowerCase() === clean) || null;
+    return users.find(u => u.username.trim().toLowerCase() === clean) || null;
   }
 
   public async getUserById(id: string): Promise<User | null> {
@@ -262,6 +365,9 @@ class ProductionStorageService implements IStorageService {
     }
     this.setItem(STORAGE_KEYS.CUSTOMERS, customers);
 
+    // Keep linked customer User login account strictly in sync
+    this.syncCustomerUserRecord(customer);
+
     await this.addAuditLog({
       userId,
       userName,
@@ -302,9 +408,15 @@ class ProductionStorageService implements IStorageService {
 
       // Find corresponding user credential if created
       const matchingUser = newUsers.find(u => u.customerId === cust.id);
-      if (matchingUser && !existingUsernames.has(matchingUser.username.trim().toLowerCase())) {
-        existingUsernames.add(matchingUser.username.trim().toLowerCase());
-        toAddUsers.push(matchingUser);
+      if (matchingUser) {
+        const cleanUser = matchingUser.username.trim().toLowerCase();
+        if (!existingUsernames.has(cleanUser)) {
+          existingUsernames.add(cleanUser);
+          toAddUsers.push({
+            ...matchingUser,
+            username: cleanUser,
+          });
+        }
       }
     }
 
@@ -386,7 +498,7 @@ class ProductionStorageService implements IStorageService {
     } else {
       user = {
         id: 'usr_c_' + Date.now(),
-        username: targetCust.username || `user_${Date.now()}`,
+        username: (targetCust.username || `user_${Date.now()}`).trim().toLowerCase(),
         passwordHash,
         salt,
         role: 'customer',

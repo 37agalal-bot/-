@@ -9,7 +9,7 @@ import {
   Eye,
   EyeOff,
 } from 'lucide-react';
-import { checkBruteForceLock, recordFailedLogin, resetFailedLogins, sanitizeInput } from '../utils/crypto.ts';
+import { checkBruteForceLock, recordFailedLogin, resetFailedLogins } from '../utils/crypto.ts';
 import { Button } from './ui/DesignSystem.tsx';
 import { ar } from '../i18n/ar.ts';
 
@@ -45,7 +45,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
     e.preventDefault();
     setErrorMessage('');
 
-    const cleanUser = sanitizeInput(username.trim());
+    const cleanUser = username.trim().toLowerCase();
     if (!cleanUser || !password) {
       setErrorMessage('يرجى إدخال اسم المستخدم وكلمة المرور.');
       return;
