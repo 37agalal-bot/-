@@ -107,7 +107,12 @@ export function calculateDailyClosing(
   const totalSales = Math.round((cashSales + creditSales) * 100) / 100;
   const totalCollections = Math.round(dayCollections.reduce((sum, c) => sum + (c.amount || 0), 0) * 100) / 100;
   const totalExpenses = Math.round(dayExpenses.reduce((sum, e) => sum + (e.amount || 0), 0) * 100) / 100;
-  const totalInvoices = Math.round(dayInvoices.reduce((sum, inv) => sum + (inv.paidAmount || inv.amount || 0), 0) * 100) / 100;
+  const totalInvoices = Math.round(
+    dayInvoices.reduce(
+      (sum, inv) => sum + (inv.paidAmount !== undefined && inv.paidAmount !== null ? Number(inv.paidAmount) : Number(inv.amount) || 0),
+      0
+    ) * 100
+  ) / 100;
 
   // Daily Result = Total Sales − Expenses − Invoices
   const dailyNetResult = Math.round((totalSales - totalExpenses - totalInvoices) * 100) / 100;

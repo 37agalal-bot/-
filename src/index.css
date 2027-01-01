@@ -51,6 +51,9 @@
     color: #162033;
     -webkit-tap-highlight-color: transparent;
     text-rendering: optimizeLegibility;
+    overflow-x: clip;
+    overscroll-behavior-y: none;
+    -webkit-text-size-adjust: 100%;
   }
 
   /* Enforce IBM Plex Sans Arabic everywhere including form elements & exports */
@@ -174,9 +177,32 @@
   background: rgba(110, 126, 150, 0.45);
 }
 
-/* Safe area padding helper for mobile bottom bar */
+/* Safe area padding helpers for modern smartphones (notch / Dynamic Island / home indicator) */
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
 .pb-safe {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.fab-safe-bottom {
+  bottom: calc(74px + env(safe-area-inset-bottom));
+}
+
+/* Smooth momentum scroll on iOS tables & horizontal panes */
+.overflow-x-auto,
+.overflow-y-auto {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Prevent iOS Safari auto-zoom when focusing inputs on mobile */
+@media (max-width: 640px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
 }
 
 /* Dedicated A5 Print Styles */

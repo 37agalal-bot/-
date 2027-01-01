@@ -1,4 +1,18 @@
 import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  setDoc,
+  deleteDoc,
+  query,
+  where,
+  limit,
+  orderBy,
+  writeBatch,
+} from 'firebase/firestore';
+import { db, OperationType, handleFirestoreError } from '../firebase.ts';
+import {
   User,
   Customer,
   Operation,
@@ -15,7 +29,7 @@ import { calculateCustomerBalance, calculateDailyClosing } from '../utils/calcul
 
 /**
  * Storage Service Abstraction Layer
- * Structured 1:1 to map cleanly to Firebase Authentication + Cloud Firestore.
+ * Backed by Cloud Firestore for real-time cross-device persistence.
  * Clean, production-ready, zero-mock data.
  */
 export interface IStorageService {
@@ -83,18 +97,21 @@ export interface IStorageService {
   clearAllData(userId: string, userName: string): Promise<void>;
 }
 
-const STORAGE_KEYS = {
-  USERS: 'app_ledger_prod_users_v2',
-  CUSTOMERS: 'app_ledger_prod_customers_v2',
-  OPERATIONS: 'app_ledger_prod_operations_v2',
-  COLLECTIONS: 'app_ledger_prod_collections_v2',
-  EXPENSES: 'app_ledger_prod_expenses_v2',
-  INVOICES: 'app_ledger_prod_invoices_v2',
-  CLOSINGS: 'app_ledger_prod_closings_v2',
-  AUDIT: 'app_ledger_prod_audit_v2',
-  NOTIFICATIONS: 'app_ledger_prod_notifications_v2',
-  SETTINGS: 'app_ledger_prod_settings_v2',
-  SETUP_DONE: 'app_ledger_prod_setup_completed_v2',
+const COLLECTIONS = {
+  META: 'meta',
+  SETTINGS: 'settings',
+  USERS: 'users',
+  CUSTOMERS: 'customers',
+  OPERATIONS: 'operations',
+  COLLECTIONS: 'collections',
+  EXPENSES: 'expenses',
+  INVOICES: 'invoices',
+  CLOSINGS: 'closings',
+  AUDIT: 'auditLogs',
+  NOTIFICATIONS: 'notifications',
+} as const;
+
+const LOCAL_KEYS = {
   LAST_BACKUP: 'app_ledger_last_backup_timestamp',
 };
 
@@ -117,31 +134,149 @@ const DEFAULT_SETTINGS: AppSettings = {
   ],
 };
 
-class ProductionStorageService implements IStorageService {
-  private getItem<T>(key: string, defaultValue: T): T {
-    try {
-      const data = localStorage.getItem(key);
-      return data ? JSON.parse(data) : defaultValue;
-    } catch (e) {
-      console.warn(`Error reading key ${key} from storage:`, e);
-      return defaultValue;
+function stripUndefined<T extends Record<string, any>>(obj: T): Record<string, any> {
+  const clean: Record<string, any> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      clean[key] = value;
     }
   }
+  return clean;
+}
 
-  private setItem<T>(key: string, value: T): void {
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-    } catch (e) {
-      console.error(`Error saving key ${key} to storage:`, e);
-    }
+function truncateStr(val: string | undefined, maxLen = 7800): string | undefined {
+  if (val === undefined) return undefined;
+  return val.length > maxLen ? val.slice(0, maxLen) : val;
+}
+
+function sanitizeId(raw: string, fallbackPrefix: string): string {
+  const cleaned = (raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  return cleaned || `${fallbackPrefix}_${Date.now()}`;
+}
+
+function normalizeSettingsForDb(settings: AppSettings): Record<string, any> {
+  const normalized: Record<string, any> = {
+    businessName: (settings.businessName || '').slice(0, 160),
+    businessSubtitle: (settings.businessSubtitle || '').slice(0, 240),
+    phone: (settings.phone || '').slice(0, 60),
+    address: (settings.address || '').slice(0, 240),
+    currency: (settings.currency || 'ج.م').slice(0, 20),
+    a5PrintHeader: (settings.a5PrintHeader || '').slice(0, 400),
+    a5PrintFooter: (settings.a5PrintFooter || '').slice(0, 600),
+    expenseCategories: Array.isArray(settings.expenseCategories)
+      ? settings.expenseCategories.slice(0, 50).map(c => String(c).slice(0, 120))
+      : DEFAULT_SETTINGS.expenseCategories,
+  };
+  if (settings.logoUrl && settings.logoUrl.length <= 500) {
+    normalized.logoUrl = settings.logoUrl;
   }
+  return normalized;
+}
 
+function buildCustomerUserPayload(customer: Customer): User | null {
+  const cleanUsername = customer.username?.trim().toLowerCase();
+  if (!cleanUsername || !customer.passwordHash || !customer.salt) {
+    return null;
+  }
+  const safeCustId = sanitizeId(customer.id, 'cust');
+  return {
+    id: `usr_c_${safeCustId}`,
+    username: cleanUsername.slice(0, 80),
+    passwordHash: customer.passwordHash,
+    salt: customer.salt,
+    role: 'customer',
+    customerId: safeCustId,
+    name: (customer.name || cleanUsername).slice(0, 160),
+    createdAt: customer.createdAt || new Date().toISOString(),
+    mustChangePassword: false,
+    status: customer.status || 'active',
+  };
+}
+
+function normalizeCustomerForDb(customer: Customer): Record<string, any> {
+  const safeId = sanitizeId(customer.id, 'cust');
+  const cleanUsername = customer.username ? customer.username.trim().toLowerCase().slice(0, 80) : undefined;
+  return stripUndefined({
+    id: safeId,
+    name: (customer.name || '').trim().slice(0, 160),
+    phone: (customer.phone || '').slice(0, 40),
+    address: (customer.address || '').slice(0, 240),
+    initialBalance: Number(customer.initialBalance) || 0,
+    currentBalance: Number(customer.currentBalance) || 0,
+    notes: (customer.notes || '').slice(0, 1000),
+    createdAt: customer.createdAt || new Date().toISOString(),
+    updatedAt: customer.updatedAt || new Date().toISOString(),
+    hasLoginAccount: Boolean(customer.hasLoginAccount && cleanUsername && customer.passwordHash && customer.salt),
+    username: cleanUsername,
+    passwordHash: customer.passwordHash,
+    salt: customer.salt,
+    status: customer.status === 'suspended' ? 'suspended' : 'active',
+    plainPasswordPreview: customer.plainPasswordPreview
+      ? String(customer.plainPasswordPreview).slice(0, 128)
+      : undefined,
+  });
+}
+
+function normalizeUserForDb(user: User): Record<string, any> {
+  const safeId = sanitizeId(user.id, 'usr');
+  return stripUndefined({
+    id: safeId,
+    username: (user.username || '').trim().toLowerCase().slice(0, 80),
+    passwordHash: user.passwordHash,
+    salt: user.salt,
+    role: user.role === 'admin' ? 'admin' : 'customer',
+    customerId: user.customerId ? sanitizeId(user.customerId, 'cust') : undefined,
+    name: (user.name || user.username || '').slice(0, 160),
+    createdAt: user.createdAt || new Date().toISOString(),
+    lastLoginAt: user.lastLoginAt,
+    mustChangePassword: Boolean(user.mustChangePassword),
+    status: user.status === 'suspended' ? 'suspended' : 'active',
+  });
+}
+
+function safeSetLocal(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage errors in strict in-app browsers
+  }
+}
+
+async function commitInChunks(
+  ops: Array<(batch: ReturnType<typeof writeBatch>) => void>,
+  chunkSize = 350
+): Promise<void> {
+  for (let i = 0; i < ops.length; i += chunkSize) {
+    const batch = writeBatch(db);
+    const slice = ops.slice(i, i + chunkSize);
+    slice.forEach(apply => apply(batch));
+    await batch.commit();
+  }
+}
+
+class FirestoreStorageService implements IStorageService {
   // --- SYSTEM SETUP ---
   public async isSystemSetup(): Promise<boolean> {
-    const isDone = localStorage.getItem(STORAGE_KEYS.SETUP_DONE);
-    if (!isDone) return false;
-    const users = await this.getUsers();
-    return users.some(u => u.role === 'admin');
+    try {
+      const metaSnap = await getDoc(doc(db, COLLECTIONS.META, 'setup'));
+      if (metaSnap.exists()) {
+        const data = metaSnap.data();
+        if (data?.isSetup === true) return true;
+      }
+
+      // Fallback check: does any admin user exist?
+      const q = query(
+        collection(db, COLLECTIONS.USERS),
+        where('role', '==', 'admin'),
+        limit(1)
+      );
+      const adminSnap = await getDocs(q);
+      return !adminSnap.empty;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${COLLECTIONS.META}/setup`);
+    }
   }
 
   public async setupSystem(
@@ -150,233 +285,199 @@ class ProductionStorageService implements IStorageService {
     passwordHash: string,
     salt: string
   ): Promise<User> {
-    const cleanUser = adminUsername.trim().toLowerCase();
+    const cleanUser = adminUsername.trim().toLowerCase().slice(0, 80);
+    const now = new Date().toISOString();
     const adminUser: User = {
-      id: 'admin_' + Date.now(),
+      id: `admin_${Date.now()}`,
       username: cleanUser,
       passwordHash,
       salt,
       role: 'admin',
       name: 'المدير العام',
-      createdAt: new Date().toISOString(),
+      createdAt: now,
       mustChangePassword: false,
       status: 'active',
     };
 
     const newSettings: AppSettings = {
       ...DEFAULT_SETTINGS,
-      businessName: businessName.trim() || 'المؤسسة التجارية',
+      businessName: (businessName.trim() || 'المؤسسة التجارية').slice(0, 160),
     };
 
-    this.setItem(STORAGE_KEYS.USERS, [adminUser]);
-    this.setItem(STORAGE_KEYS.SETTINGS, newSettings);
-    this.setItem(STORAGE_KEYS.CUSTOMERS, []);
-    this.setItem(STORAGE_KEYS.OPERATIONS, []);
-    this.setItem(STORAGE_KEYS.COLLECTIONS, []);
-    this.setItem(STORAGE_KEYS.EXPENSES, []);
-    this.setItem(STORAGE_KEYS.INVOICES, []);
-    this.setItem(STORAGE_KEYS.CLOSINGS, []);
-    this.setItem(STORAGE_KEYS.NOTIFICATIONS, []);
-    this.setItem(STORAGE_KEYS.AUDIT, [
-      {
-        id: 'aud_setup_' + Date.now(),
-        timestamp: new Date().toISOString(),
-        userId: adminUser.id,
-        userName: adminUser.name,
-        action: 'create',
-        entityType: 'settings',
-        entityId: 'initial_setup',
-        details: `تهيئة النظام لأول مرة للمنشأة: ${newSettings.businessName}، وبدء العمل بنجاح.`,
-      },
-    ]);
-    localStorage.setItem(STORAGE_KEYS.SETUP_DONE, 'true');
+    const auditEntry: AuditLog = {
+      id: `aud_setup_${Date.now()}`,
+      timestamp: now,
+      userId: adminUser.id,
+      userName: adminUser.name,
+      action: 'create',
+      entityType: 'settings',
+      entityId: 'initial_setup',
+      details: `تهيئة النظام لأول مرة للمنشأة: ${newSettings.businessName}، وبدء العمل بنجاح.`.slice(0, 1000),
+    };
 
-    return adminUser;
-  }
-
-  private syncCustomerUserRecord(customer: Customer): void {
-    const cleanUsername = customer.username?.trim().toLowerCase();
-    if (!cleanUsername || !customer.passwordHash || !customer.salt) {
-      return;
-    }
-
-    const users = this.getItem<User[]>(STORAGE_KEYS.USERS, []);
-    const existingIdx = users.findIndex(u => u.customerId === customer.id);
-
-    // Prevent colliding with an unrelated admin or another customer's username
-    const conflictingUser = users.find(
-      u => u.username.trim().toLowerCase() === cleanUsername && u.customerId !== customer.id
-    );
-    if (conflictingUser) {
-      return;
-    }
-
-    if (existingIdx >= 0) {
-      users[existingIdx] = {
-        ...users[existingIdx],
-        username: cleanUsername,
-        passwordHash: customer.passwordHash,
-        salt: customer.salt,
-        name: customer.name,
-        status: customer.status || 'active',
-        role: 'customer',
-        customerId: customer.id,
-      };
-    } else {
-      users.push({
-        id: 'usr_c_' + customer.id,
-        username: cleanUsername,
-        passwordHash: customer.passwordHash,
-        salt: customer.salt,
-        role: 'customer',
-        customerId: customer.id,
-        name: customer.name,
-        createdAt: customer.createdAt || new Date().toISOString(),
-        mustChangePassword: false,
-        status: customer.status || 'active',
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, COLLECTIONS.META, 'setup'), {
+        isSetup: true,
+        businessName: newSettings.businessName,
+        createdAt: now,
       });
-    }
-
-    this.setItem(STORAGE_KEYS.USERS, users);
-  }
-
-  private repairOrphanedCustomerUsers(): void {
-    const customers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
-    const users = this.getItem<User[]>(STORAGE_KEYS.USERS, []);
-    let changed = false;
-
-    for (const cust of customers) {
-      const cleanUsername = cust.username?.trim().toLowerCase();
-      if (!cleanUsername || !cust.passwordHash || !cust.salt) continue;
-
-      const existingIdx = users.findIndex(u => u.customerId === cust.id);
-      const conflict = users.find(
-        u => u.username.trim().toLowerCase() === cleanUsername && u.customerId !== cust.id
-      );
-      if (conflict) continue;
-
-      if (existingIdx >= 0) {
-        const u = users[existingIdx];
-        if (
-          u.username.trim().toLowerCase() !== cleanUsername ||
-          u.passwordHash !== cust.passwordHash ||
-          u.salt !== cust.salt ||
-          u.name !== cust.name ||
-          u.status !== (cust.status || 'active')
-        ) {
-          users[existingIdx] = {
-            ...u,
-            username: cleanUsername,
-            passwordHash: cust.passwordHash,
-            salt: cust.salt,
-            name: cust.name,
-            status: cust.status || 'active',
-          };
-          changed = true;
-        }
-      } else {
-        users.push({
-          id: 'usr_c_' + cust.id,
-          username: cleanUsername,
-          passwordHash: cust.passwordHash,
-          salt: cust.salt,
-          role: 'customer',
-          customerId: cust.id,
-          name: cust.name,
-          createdAt: cust.createdAt || new Date().toISOString(),
-          mustChangePassword: false,
-          status: cust.status || 'active',
-        });
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      this.setItem(STORAGE_KEYS.USERS, users);
+      batch.set(doc(db, COLLECTIONS.SETTINGS, 'app'), normalizeSettingsForDb(newSettings));
+      batch.set(doc(db, COLLECTIONS.USERS, adminUser.id), normalizeUserForDb(adminUser));
+      batch.set(doc(db, COLLECTIONS.AUDIT, auditEntry.id), stripUndefined(auditEntry));
+      await batch.commit();
+      return adminUser;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.META}/setup`);
     }
   }
 
   // --- USERS ---
   public async getUsers(): Promise<User[]> {
-    this.repairOrphanedCustomerUsers();
-    return this.getItem<User[]>(STORAGE_KEYS.USERS, []);
+    try {
+      const q = query(collection(db, COLLECTIONS.USERS), limit(500));
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as User);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.USERS);
+    }
   }
 
   public async getUserByUsername(username: string): Promise<User | null> {
-    const users = await this.getUsers();
     const clean = username.trim().toLowerCase();
-    return users.find(u => u.username.trim().toLowerCase() === clean) || null;
+    if (!clean) return null;
+
+    try {
+      // 1. Primary lookup in /users
+      const userQuery = query(
+        collection(db, COLLECTIONS.USERS),
+        where('username', '==', clean),
+        limit(1)
+      );
+      const userSnap = await getDocs(userQuery);
+      if (!userSnap.empty) {
+        return userSnap.docs[0].data() as User;
+      }
+
+      // 2. Fallback lookup in /customers and auto-sync missing /users doc
+      const custQuery = query(
+        collection(db, COLLECTIONS.CUSTOMERS),
+        where('username', '==', clean),
+        limit(1)
+      );
+      const custSnap = await getDocs(custQuery);
+      if (!custSnap.empty) {
+        const cust = custSnap.docs[0].data() as Customer;
+        const syncedUser = buildCustomerUserPayload(cust);
+        if (syncedUser) {
+          await setDoc(doc(db, COLLECTIONS.USERS, syncedUser.id), normalizeUserForDb(syncedUser));
+          return syncedUser;
+        }
+      }
+
+      return null;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.USERS);
+    }
   }
 
   public async getUserById(id: string): Promise<User | null> {
-    const users = await this.getUsers();
-    return users.find(u => u.id === id) || null;
+    try {
+      const safeId = sanitizeId(id, 'usr');
+      const snap = await getDoc(doc(db, COLLECTIONS.USERS, safeId));
+      return snap.exists() ? (snap.data() as User) : null;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${COLLECTIONS.USERS}/${id}`);
+    }
   }
 
   public async saveUser(user: User): Promise<void> {
-    const users = await this.getUsers();
-    const idx = users.findIndex(u => u.id === user.id);
-    if (idx >= 0) {
-      users[idx] = user;
-    } else {
-      users.push(user);
+    const normalized = normalizeUserForDb(user);
+    try {
+      await setDoc(doc(db, COLLECTIONS.USERS, normalized.id), normalized);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.USERS}/${normalized.id}`);
     }
-    this.setItem(STORAGE_KEYS.USERS, users);
   }
 
   public async deleteUser(id: string): Promise<void> {
-    let users = await this.getUsers();
-    users = users.filter(u => u.id !== id);
-    this.setItem(STORAGE_KEYS.USERS, users);
+    const safeId = sanitizeId(id, 'usr');
+    try {
+      await deleteDoc(doc(db, COLLECTIONS.USERS, safeId));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.USERS}/${safeId}`);
+    }
   }
 
   // --- CUSTOMERS ---
   public async getCustomers(): Promise<Customer[]> {
-    const customers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
-    const operations = await this.getOperations();
-    const collections = await this.getCollections();
+    try {
+      const [custSnap, operations, collections] = await Promise.all([
+        getDocs(query(collection(db, COLLECTIONS.CUSTOMERS), limit(500))),
+        this.getOperations(),
+        this.getCollections(),
+      ]);
 
-    // Recompute current balances dynamically from live transactions
-    return customers.map(c => {
-      const calculated = calculateCustomerBalance(c, operations, collections);
-      return {
-        ...c,
-        status: c.status || 'active',
-        currentBalance: calculated,
-      };
-    });
+      return custSnap.docs.map(d => {
+        const c = d.data() as Customer;
+        const calculated = calculateCustomerBalance(c, operations, collections);
+        return {
+          ...c,
+          status: c.status || 'active',
+          currentBalance: calculated,
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.CUSTOMERS);
+    }
   }
 
   public async getCustomerById(id: string): Promise<Customer | null> {
-    const customers = await this.getCustomers();
-    return customers.find(c => c.id === id) || null;
+    try {
+      const safeId = sanitizeId(id, 'cust');
+      const snap = await getDoc(doc(db, COLLECTIONS.CUSTOMERS, safeId));
+      if (!snap.exists()) return null;
+      const c = snap.data() as Customer;
+      return {
+        ...c,
+        status: c.status || 'active',
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${COLLECTIONS.CUSTOMERS}/${id}`);
+    }
   }
 
   public async saveCustomer(customer: Customer, userId: string, userName: string): Promise<void> {
-    const customers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
-    const idx = customers.findIndex(c => c.id === customer.id);
-    const isNew = idx < 0;
-    const oldVal = !isNew ? JSON.stringify(customers[idx]) : undefined;
+    const safeCust = normalizeCustomerForDb(customer);
+    const custRef = doc(db, COLLECTIONS.CUSTOMERS, safeCust.id);
+    const custSnap = await getDoc(custRef).catch(() => null);
+    const isNew = !custSnap || !custSnap.exists();
+    const oldVal = !isNew ? truncateStr(JSON.stringify(custSnap.data())) : undefined;
 
-    if (isNew) {
-      customers.push(customer);
-    } else {
-      customers[idx] = customer;
+    try {
+      const batch = writeBatch(db);
+      batch.set(custRef, safeCust);
+
+      // Atomically keep linked customer User login account in sync
+      const userPayload = buildCustomerUserPayload(safeCust as Customer);
+      if (userPayload) {
+        batch.set(doc(db, COLLECTIONS.USERS, userPayload.id), normalizeUserForDb(userPayload));
+      }
+
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.CUSTOMERS}/${safeCust.id}`);
     }
-    this.setItem(STORAGE_KEYS.CUSTOMERS, customers);
 
-    // Keep linked customer User login account strictly in sync
-    this.syncCustomerUserRecord(customer);
-
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: isNew ? 'create' : 'update',
       entityType: 'customer',
-      entityId: customer.id,
-      details: `${isNew ? 'إضافة عميل جديد' : 'تعديل بيانات عميل'}: ${customer.name}`,
+      entityId: safeCust.id,
+      details: `${isNew ? 'إضافة عميل جديد' : 'تعديل بيانات عميل'}: ${safeCust.name}`.slice(0, 1000),
       oldValue: oldVal,
-      newValue: JSON.stringify(customer),
+      newValue: truncateStr(JSON.stringify(safeCust)),
     });
   }
 
@@ -386,56 +487,88 @@ class ProductionStorageService implements IStorageService {
     userId: string,
     userName: string
   ): Promise<{ added: number; skipped: number }> {
-    const existingCustomers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
-    const existingUsers = this.getItem<User[]>(STORAGE_KEYS.USERS, []);
+    try {
+      const [custSnap, userSnap] = await Promise.all([
+        getDocs(query(collection(db, COLLECTIONS.CUSTOMERS), limit(500))),
+        getDocs(query(collection(db, COLLECTIONS.USERS), limit(500))),
+      ]);
 
-    const existingNames = new Set(existingCustomers.map(c => c.name.trim().toLowerCase()));
-    const existingUsernames = new Set(existingUsers.map(u => u.username.trim().toLowerCase()));
+      const existingNames = new Set(
+        custSnap.docs.map(d => String(d.data().name || '').trim().toLowerCase())
+      );
+      const existingUsernames = new Set(
+        userSnap.docs.map(d => String(d.data().username || '').trim().toLowerCase())
+      );
 
-    const toAddCustomers: Customer[] = [];
-    const toAddUsers: User[] = [];
-    let skipped = 0;
+      const writeOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      let added = 0;
+      let skipped = 0;
 
-    for (const cust of newCustomers) {
-      const normName = cust.name.trim().toLowerCase();
-      if (existingNames.has(normName)) {
-        skipped++;
-        continue;
-      }
-
-      existingNames.add(normName);
-      toAddCustomers.push(cust);
-
-      // Find corresponding user credential if created
-      const matchingUser = newUsers.find(u => u.customerId === cust.id);
-      if (matchingUser) {
-        const cleanUser = matchingUser.username.trim().toLowerCase();
-        if (!existingUsernames.has(cleanUser)) {
-          existingUsernames.add(cleanUser);
-          toAddUsers.push({
-            ...matchingUser,
-            username: cleanUser,
-          });
+      for (const cust of newCustomers) {
+        const normName = cust.name.trim().toLowerCase();
+        if (existingNames.has(normName)) {
+          skipped++;
+          continue;
         }
+        existingNames.add(normName);
+
+        const safeCust = normalizeCustomerForDb(cust);
+        const custId = safeCust.id;
+
+        const matchingUser = newUsers.find(u => u.customerId === cust.id);
+        let finalUser: Record<string, any> | null = null;
+
+        if (matchingUser) {
+          const cleanUser = matchingUser.username.trim().toLowerCase();
+          if (!existingUsernames.has(cleanUser)) {
+            existingUsernames.add(cleanUser);
+            safeCust.username = cleanUser;
+            safeCust.passwordHash = matchingUser.passwordHash;
+            safeCust.salt = matchingUser.salt;
+            safeCust.hasLoginAccount = true;
+            finalUser = normalizeUserForDb({
+              ...matchingUser,
+              id: `usr_c_${custId}`,
+              customerId: custId,
+              username: cleanUser,
+              name: safeCust.name,
+              role: 'customer',
+              status: safeCust.status,
+            });
+          }
+        } else {
+          const built = buildCustomerUserPayload(safeCust as Customer);
+          if (built && !existingUsernames.has(built.username)) {
+            existingUsernames.add(built.username);
+            finalUser = normalizeUserForDb(built);
+          }
+        }
+
+        writeOps.push(batch => {
+          batch.set(doc(db, COLLECTIONS.CUSTOMERS, custId), safeCust);
+          if (finalUser) {
+            batch.set(doc(db, COLLECTIONS.USERS, finalUser.id), finalUser);
+          }
+        });
+        added++;
       }
+
+      // Max 500 ops per batch; 170 pairs = 340 writes safely under limit
+      await commitInChunks(writeOps, 170);
+
+      await this.safeAddAuditLog({
+        userId,
+        userName,
+        action: 'create',
+        entityType: 'customer',
+        entityId: `bulk_import_${Date.now()}`,
+        details: `استيراد جماعي للعملاء: تم إضافة ${added} عميل جديد، وتخطي ${skipped} مكرر.`,
+      });
+
+      return { added, skipped };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, COLLECTIONS.CUSTOMERS);
     }
-
-    const mergedCustomers = [...existingCustomers, ...toAddCustomers];
-    const mergedUsers = [...existingUsers, ...toAddUsers];
-
-    this.setItem(STORAGE_KEYS.CUSTOMERS, mergedCustomers);
-    this.setItem(STORAGE_KEYS.USERS, mergedUsers);
-
-    await this.addAuditLog({
-      userId,
-      userName,
-      action: 'create',
-      entityType: 'customer',
-      entityId: 'bulk_import_' + Date.now(),
-      details: `استيراد جماعي للعملاء: تم إضافة ${toAddCustomers.length} عميل جديد، وتخطي ${skipped} مكرر.`,
-    });
-
-    return { added: toAddCustomers.length, skipped };
   }
 
   public async toggleCustomerStatus(
@@ -444,29 +577,46 @@ class ProductionStorageService implements IStorageService {
     userId: string,
     userName: string
   ): Promise<void> {
-    const customers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
-    const target = customers.find(c => c.id === customerId);
-    if (!target) return;
+    const safeCustId = sanitizeId(customerId, 'cust');
+    const custRef = doc(db, COLLECTIONS.CUSTOMERS, safeCustId);
+    const snap = await getDoc(custRef);
+    if (!snap.exists()) return;
 
-    target.status = status;
-    target.updatedAt = new Date().toISOString();
-    this.setItem(STORAGE_KEYS.CUSTOMERS, customers);
+    const target = snap.data() as Customer;
+    const updatedCustomer = normalizeCustomerForDb({
+      ...target,
+      id: safeCustId,
+      status,
+      updatedAt: new Date().toISOString(),
+    });
 
-    // Also update customer User record status if exists
-    const users = await this.getUsers();
-    const user = users.find(u => u.customerId === customerId);
-    if (user) {
-      user.status = status;
-      this.setItem(STORAGE_KEYS.USERS, users);
+    try {
+      const batch = writeBatch(db);
+      batch.set(custRef, updatedCustomer);
+
+      const userQuery = query(
+        collection(db, COLLECTIONS.USERS),
+        where('customerId', '==', safeCustId),
+        limit(5)
+      );
+      const userSnap = await getDocs(userQuery);
+      userSnap.docs.forEach(uDoc => {
+        const u = uDoc.data() as User;
+        batch.set(uDoc.ref, normalizeUserForDb({ ...u, status }));
+      });
+
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `${COLLECTIONS.CUSTOMERS}/${safeCustId}`);
     }
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'update',
       entityType: 'customer',
-      entityId: customerId,
-      details: `تعديل حالة العميل ${target.name} إلى: ${status === 'active' ? 'نشط' : 'موقوف'}`,
+      entityId: safeCustId,
+      details: `تعديل حالة العميل ${target.name} إلى: ${status === 'active' ? 'نشط' : 'موقوف'}`.slice(0, 1000),
     });
   }
 
@@ -478,424 +628,717 @@ class ProductionStorageService implements IStorageService {
     userId: string,
     userName: string
   ): Promise<void> {
-    const customers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
-    const targetCust = customers.find(c => c.id === customerId);
-    if (!targetCust) return;
+    const safeCustId = sanitizeId(customerId, 'cust');
+    const custRef = doc(db, COLLECTIONS.CUSTOMERS, safeCustId);
+    const snap = await getDoc(custRef);
+    if (!snap.exists()) return;
 
-    targetCust.plainPasswordPreview = plainPasswordPreview;
-    targetCust.passwordHash = passwordHash;
-    targetCust.salt = salt;
-    targetCust.hasLoginAccount = true;
-    targetCust.updatedAt = new Date().toISOString();
-    this.setItem(STORAGE_KEYS.CUSTOMERS, customers);
+    const targetCust = snap.data() as Customer;
+    const updatedCust = normalizeCustomerForDb({
+      ...targetCust,
+      id: safeCustId,
+      plainPasswordPreview,
+      passwordHash,
+      salt,
+      hasLoginAccount: true,
+      updatedAt: new Date().toISOString(),
+    });
 
-    const users = await this.getUsers();
-    let user = users.find(u => u.customerId === customerId);
-    if (user) {
-      user.passwordHash = passwordHash;
-      user.salt = salt;
-      user.status = targetCust.status;
-    } else {
-      user = {
-        id: 'usr_c_' + Date.now(),
-        username: (targetCust.username || `user_${Date.now()}`).trim().toLowerCase(),
-        passwordHash,
-        salt,
-        role: 'customer',
-        customerId,
-        name: targetCust.name,
-        createdAt: new Date().toISOString(),
-        status: targetCust.status,
-      };
-      users.push(user);
+    const userIdDoc = `usr_c_${safeCustId}`;
+    const userPayload: User = {
+      id: userIdDoc,
+      username: (updatedCust.username || `user_${safeCustId}`).trim().toLowerCase().slice(0, 80),
+      passwordHash,
+      salt,
+      role: 'customer',
+      customerId: safeCustId,
+      name: updatedCust.name,
+      createdAt: targetCust.createdAt || new Date().toISOString(),
+      mustChangePassword: false,
+      status: updatedCust.status,
+    };
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(custRef, updatedCust);
+      batch.set(doc(db, COLLECTIONS.USERS, userIdDoc), normalizeUserForDb(userPayload));
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `${COLLECTIONS.CUSTOMERS}/${safeCustId}`);
     }
-    this.setItem(STORAGE_KEYS.USERS, users);
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'password_change',
       entityType: 'customer',
-      entityId: customerId,
-      details: `إعادة تعيين وتوليد كلمة مرور جديدة لحساب العميل: ${targetCust.name}`,
+      entityId: safeCustId,
+      details: `إعادة تعيين وتوليد كلمة مرور جديدة لحساب العميل: ${updatedCust.name}`.slice(0, 1000),
     });
   }
 
   public async deleteCustomer(id: string, userId: string, userName: string): Promise<void> {
-    const customers = this.getItem<Customer[]>(STORAGE_KEYS.CUSTOMERS, []);
-    const target = customers.find(c => c.id === id);
-    if (!target) return;
+    const safeCustId = sanitizeId(id, 'cust');
+    const custRef = doc(db, COLLECTIONS.CUSTOMERS, safeCustId);
+    const snap = await getDoc(custRef);
+    if (!snap.exists()) return;
+    const target = snap.data() as Customer;
 
-    const remaining = customers.filter(c => c.id !== id);
-    this.setItem(STORAGE_KEYS.CUSTOMERS, remaining);
+    try {
+      const batch = writeBatch(db);
+      batch.delete(custRef);
 
-    const users = await this.getUsers();
-    const customerUser = users.find(u => u.customerId === id);
-    if (customerUser) {
-      await this.deleteUser(customerUser.id);
+      const userQuery = query(
+        collection(db, COLLECTIONS.USERS),
+        where('customerId', '==', safeCustId),
+        limit(5)
+      );
+      const userSnap = await getDocs(userQuery);
+      userSnap.docs.forEach(uDoc => batch.delete(uDoc.ref));
+
+      // Also clean deterministic user ID if different
+      batch.delete(doc(db, COLLECTIONS.USERS, `usr_c_${safeCustId}`));
+
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.CUSTOMERS}/${safeCustId}`);
     }
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'delete',
       entityType: 'customer',
-      entityId: id,
-      details: `حذف العميل: ${target.name}`,
-      oldValue: JSON.stringify(target),
+      entityId: safeCustId,
+      details: `حذف العميل: ${target.name}`.slice(0, 1000),
+      oldValue: truncateStr(JSON.stringify(target)),
     });
   }
 
   // --- OPERATIONS ---
   public async getOperations(date?: string): Promise<Operation[]> {
-    const ops = this.getItem<Operation[]>(STORAGE_KEYS.OPERATIONS, []);
-    if (!date) return ops;
-    return ops.filter(op => op.date === date);
+    try {
+      const q = date
+        ? query(collection(db, COLLECTIONS.OPERATIONS), where('date', '==', date), limit(1000))
+        : query(collection(db, COLLECTIONS.OPERATIONS), limit(2000));
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as Operation);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.OPERATIONS);
+    }
   }
 
   public async saveOperation(operation: Operation, userId: string, userName: string): Promise<void> {
-    const ops = this.getItem<Operation[]>(STORAGE_KEYS.OPERATIONS, []);
-    const idx = ops.findIndex(o => o.id === operation.id);
-    const isNew = idx < 0;
-    const oldVal = !isNew ? JSON.stringify(ops[idx]) : undefined;
+    const safeId = sanitizeId(operation.id, 'op');
+    const payload = stripUndefined({
+      ...operation,
+      id: safeId,
+      rowNumber: Number(operation.rowNumber) || 0,
+      cartVehicle: String(operation.cartVehicle || '').slice(0, 80),
+      customerId: sanitizeId(operation.customerId, 'cust'),
+      customerName: String(operation.customerName || '').slice(0, 160),
+      description: String(operation.description || '').slice(0, 300),
+      notes: operation.notes ? String(operation.notes).slice(0, 500) : undefined,
+      quantity: Math.max(0, Number(operation.quantity) || 0),
+      price: Math.max(0, Number(operation.price) || 0),
+      total: Math.max(0, Number(operation.total) || 0),
+      type: operation.type === 'cash' ? 'cash' : 'credit',
+      date: String(operation.date || '').slice(0, 20),
+      time: String(operation.time || '').slice(0, 20),
+      createdAt: operation.createdAt || new Date().toISOString(),
+      createdByUserId: String(operation.createdByUserId || userId).slice(0, 128),
+      createdByUserName: String(operation.createdByUserName || userName).slice(0, 160),
+    });
 
-    if (isNew) {
-      ops.push(operation);
-    } else {
-      ops[idx] = operation;
+    const ref = doc(db, COLLECTIONS.OPERATIONS, safeId);
+    const prev = await getDoc(ref).catch(() => null);
+    const isNew = !prev || !prev.exists();
+
+    try {
+      await setDoc(ref, payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.OPERATIONS}/${safeId}`);
     }
-    this.setItem(STORAGE_KEYS.OPERATIONS, ops);
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: isNew ? 'create' : 'update',
       entityType: 'operation',
-      entityId: operation.id,
-      details: `${isNew ? 'إضافة سطر بيع' : 'تعديل سطر بيع'}: عربية ${operation.cartVehicle} - ${operation.customerName} - الناتج ${operation.total}`,
-      oldValue: oldVal,
-      newValue: JSON.stringify(operation),
+      entityId: safeId,
+      details: `${isNew ? 'إضافة سطر بيع' : 'تعديل سطر بيع'}: عربية ${payload.cartVehicle} - ${payload.customerName} - الناتج ${payload.total}`.slice(0, 1000),
+      oldValue: !isNew ? truncateStr(JSON.stringify(prev.data())) : undefined,
+      newValue: truncateStr(JSON.stringify(payload)),
     });
   }
 
   public async deleteOperation(id: string, userId: string, userName: string): Promise<void> {
-    const ops = this.getItem<Operation[]>(STORAGE_KEYS.OPERATIONS, []);
-    const target = ops.find(o => o.id === id);
-    if (!target) return;
+    const safeId = sanitizeId(id, 'op');
+    const ref = doc(db, COLLECTIONS.OPERATIONS, safeId);
+    const prev = await getDoc(ref);
+    if (!prev.exists()) return;
+    const target = prev.data() as Operation;
 
-    const remaining = ops.filter(o => o.id !== id);
-    this.setItem(STORAGE_KEYS.OPERATIONS, remaining);
+    try {
+      await deleteDoc(ref);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.OPERATIONS}/${safeId}`);
+    }
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'delete',
       entityType: 'operation',
-      entityId: id,
-      details: `حذف سطر بيع: ${target.customerName} - ${target.description} (م ${target.rowNumber})`,
-      oldValue: JSON.stringify(target),
+      entityId: safeId,
+      details: `حذف سطر بيع: ${target.customerName} - ${target.description} (م ${target.rowNumber})`.slice(0, 1000),
+      oldValue: truncateStr(JSON.stringify(target)),
     });
   }
 
   // --- COLLECTIONS ---
   public async getCollections(date?: string): Promise<Collection[]> {
-    const cols = this.getItem<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
-    if (!date) return cols;
-    return cols.filter(c => c.date === date);
+    try {
+      const q = date
+        ? query(collection(db, COLLECTIONS.COLLECTIONS), where('date', '==', date), limit(1000))
+        : query(collection(db, COLLECTIONS.COLLECTIONS), limit(2000));
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as Collection);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.COLLECTIONS);
+    }
   }
 
-  public async saveCollection(collection: Collection, userId: string, userName: string): Promise<void> {
-    const cols = this.getItem<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
-    const idx = cols.findIndex(c => c.id === collection.id);
-    const isNew = idx < 0;
-    const oldVal = !isNew ? JSON.stringify(cols[idx]) : undefined;
+  public async saveCollection(col: Collection, userId: string, userName: string): Promise<void> {
+    const safeId = sanitizeId(col.id, 'col');
+    const payload = stripUndefined({
+      ...col,
+      id: safeId,
+      customerId: sanitizeId(col.customerId, 'cust'),
+      customerName: String(col.customerName || '').slice(0, 160),
+      amount: Math.max(0, Number(col.amount) || 0),
+      date: String(col.date || '').slice(0, 20),
+      time: String(col.time || '').slice(0, 20),
+      notes: col.notes ? String(col.notes).slice(0, 500) : undefined,
+      receiptNumber: col.receiptNumber ? String(col.receiptNumber).slice(0, 80) : undefined,
+      createdAt: col.createdAt || new Date().toISOString(),
+      createdByUserId: String(col.createdByUserId || userId).slice(0, 128),
+      createdByUserName: String(col.createdByUserName || userName).slice(0, 160),
+    });
 
-    if (isNew) {
-      cols.push(collection);
-    } else {
-      cols[idx] = collection;
+    const ref = doc(db, COLLECTIONS.COLLECTIONS, safeId);
+    const prev = await getDoc(ref).catch(() => null);
+    const isNew = !prev || !prev.exists();
+
+    try {
+      await setDoc(ref, payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.COLLECTIONS}/${safeId}`);
     }
-    this.setItem(STORAGE_KEYS.COLLECTIONS, cols);
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: isNew ? 'create' : 'update',
       entityType: 'collection',
-      entityId: collection.id,
-      details: `${isNew ? 'تسجيل تحصيل جديد' : 'تعديل تحصيل'}: العميل ${collection.customerName} - مبلغ ${collection.amount}`,
-      oldValue: oldVal,
-      newValue: JSON.stringify(collection),
+      entityId: safeId,
+      details: `${isNew ? 'تسجيل تحصيل جديد' : 'تعديل تحصيل'}: العميل ${payload.customerName} - مبلغ ${payload.amount}`.slice(0, 1000),
+      oldValue: !isNew ? truncateStr(JSON.stringify(prev.data())) : undefined,
+      newValue: truncateStr(JSON.stringify(payload)),
     });
   }
 
   public async deleteCollection(id: string, userId: string, userName: string): Promise<void> {
-    const cols = this.getItem<Collection[]>(STORAGE_KEYS.COLLECTIONS, []);
-    const target = cols.find(c => c.id === id);
-    if (!target) return;
+    const safeId = sanitizeId(id, 'col');
+    const ref = doc(db, COLLECTIONS.COLLECTIONS, safeId);
+    const prev = await getDoc(ref);
+    if (!prev.exists()) return;
+    const target = prev.data() as Collection;
 
-    const remaining = cols.filter(c => c.id !== id);
-    this.setItem(STORAGE_KEYS.COLLECTIONS, remaining);
+    try {
+      await deleteDoc(ref);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.COLLECTIONS}/${safeId}`);
+    }
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'delete',
       entityType: 'collection',
-      entityId: id,
-      details: `حذف دفعة تحصيل: ${target.customerName} بمبلغ ${target.amount}`,
-      oldValue: JSON.stringify(target),
+      entityId: safeId,
+      details: `حذف دفعة تحصيل: ${target.customerName} بمبلغ ${target.amount}`.slice(0, 1000),
+      oldValue: truncateStr(JSON.stringify(target)),
     });
   }
 
   // --- EXPENSES ---
   public async getExpenses(date?: string): Promise<Expense[]> {
-    const expenses = this.getItem<Expense[]>(STORAGE_KEYS.EXPENSES, []);
-    if (!date) return expenses;
-    return expenses.filter(e => e.date === date);
+    try {
+      const q = date
+        ? query(collection(db, COLLECTIONS.EXPENSES), where('date', '==', date), limit(1000))
+        : query(collection(db, COLLECTIONS.EXPENSES), limit(2000));
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as Expense);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.EXPENSES);
+    }
   }
 
   public async saveExpense(expense: Expense, userId: string, userName: string): Promise<void> {
-    const expenses = this.getItem<Expense[]>(STORAGE_KEYS.EXPENSES, []);
-    const idx = expenses.findIndex(e => e.id === expense.id);
-    const isNew = idx < 0;
-    const oldVal = !isNew ? JSON.stringify(expenses[idx]) : undefined;
+    const safeId = sanitizeId(expense.id, 'exp');
+    const payload = stripUndefined({
+      ...expense,
+      id: safeId,
+      category: String(expense.category || '').slice(0, 120),
+      amount: Math.max(0, Number(expense.amount) || 0),
+      date: String(expense.date || '').slice(0, 20),
+      notes: expense.notes ? String(expense.notes).slice(0, 500) : undefined,
+      createdAt: expense.createdAt || new Date().toISOString(),
+      createdByUserId: String(expense.createdByUserId || userId).slice(0, 128),
+      createdByUserName: String(expense.createdByUserName || userName).slice(0, 160),
+    });
 
-    if (isNew) {
-      expenses.push(expense);
-    } else {
-      expenses[idx] = expense;
+    const ref = doc(db, COLLECTIONS.EXPENSES, safeId);
+    const prev = await getDoc(ref).catch(() => null);
+    const isNew = !prev || !prev.exists();
+
+    try {
+      await setDoc(ref, payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.EXPENSES}/${safeId}`);
     }
-    this.setItem(STORAGE_KEYS.EXPENSES, expenses);
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: isNew ? 'create' : 'update',
       entityType: 'expense',
-      entityId: expense.id,
-      details: `${isNew ? 'تسجيل مصروف' : 'تعديل مصروف'}: ${expense.category} - مبلغ ${expense.amount}`,
-      oldValue: oldVal,
-      newValue: JSON.stringify(expense),
+      entityId: safeId,
+      details: `${isNew ? 'تسجيل مصروف' : 'تعديل مصروف'}: ${payload.category} - مبلغ ${payload.amount}`.slice(0, 1000),
+      oldValue: !isNew ? truncateStr(JSON.stringify(prev.data())) : undefined,
+      newValue: truncateStr(JSON.stringify(payload)),
     });
   }
 
   public async deleteExpense(id: string, userId: string, userName: string): Promise<void> {
-    const expenses = this.getItem<Expense[]>(STORAGE_KEYS.EXPENSES, []);
-    const target = expenses.find(e => e.id === id);
-    if (!target) return;
+    const safeId = sanitizeId(id, 'exp');
+    const ref = doc(db, COLLECTIONS.EXPENSES, safeId);
+    const prev = await getDoc(ref);
+    if (!prev.exists()) return;
+    const target = prev.data() as Expense;
 
-    const remaining = expenses.filter(e => e.id !== id);
-    this.setItem(STORAGE_KEYS.EXPENSES, remaining);
+    try {
+      await deleteDoc(ref);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.EXPENSES}/${safeId}`);
+    }
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'delete',
       entityType: 'expense',
-      entityId: id,
-      details: `حذف مصروف: ${target.category} بمبلغ ${target.amount}`,
-      oldValue: JSON.stringify(target),
+      entityId: safeId,
+      details: `حذف مصروف: ${target.category} بمبلغ ${target.amount}`.slice(0, 1000),
+      oldValue: truncateStr(JSON.stringify(target)),
     });
   }
 
   // --- SUPPLIER INVOICES ---
   public async getInvoices(date?: string): Promise<SupplierInvoice[]> {
-    const invoices = this.getItem<SupplierInvoice[]>(STORAGE_KEYS.INVOICES, []);
-    if (!date) return invoices;
-    return invoices.filter(inv => inv.date === date);
+    try {
+      const q = date
+        ? query(collection(db, COLLECTIONS.INVOICES), where('date', '==', date), limit(1000))
+        : query(collection(db, COLLECTIONS.INVOICES), limit(2000));
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as SupplierInvoice);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.INVOICES);
+    }
   }
 
   public async saveInvoice(invoice: SupplierInvoice, userId: string, userName: string): Promise<void> {
-    const invoices = this.getItem<SupplierInvoice[]>(STORAGE_KEYS.INVOICES, []);
-    const idx = invoices.findIndex(i => i.id === invoice.id);
-    const isNew = idx < 0;
-    const oldVal = !isNew ? JSON.stringify(invoices[idx]) : undefined;
+    const safeId = sanitizeId(invoice.id, 'inv');
+    const payload = stripUndefined({
+      ...invoice,
+      id: safeId,
+      supplierName: String(invoice.supplierName || '').slice(0, 160),
+      invoiceNumber: invoice.invoiceNumber ? String(invoice.invoiceNumber).slice(0, 80) : undefined,
+      amount: Math.max(0, Number(invoice.amount) || 0),
+      paidAmount: Math.max(0, Number(invoice.paidAmount) || 0),
+      date: String(invoice.date || '').slice(0, 20),
+      notes: invoice.notes ? String(invoice.notes).slice(0, 500) : undefined,
+      createdAt: invoice.createdAt || new Date().toISOString(),
+      createdByUserId: String(invoice.createdByUserId || userId).slice(0, 128),
+      createdByUserName: String(invoice.createdByUserName || userName).slice(0, 160),
+    });
 
-    if (isNew) {
-      invoices.push(invoice);
-    } else {
-      invoices[idx] = invoice;
+    const ref = doc(db, COLLECTIONS.INVOICES, safeId);
+    const prev = await getDoc(ref).catch(() => null);
+    const isNew = !prev || !prev.exists();
+
+    try {
+      await setDoc(ref, payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.INVOICES}/${safeId}`);
     }
-    this.setItem(STORAGE_KEYS.INVOICES, invoices);
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: isNew ? 'create' : 'update',
       entityType: 'invoice',
-      entityId: invoice.id,
-      details: `${isNew ? 'تسجيل فاتورة مورد' : 'تعديل فاتورة مورد'}: ${invoice.supplierName} - مدفوع ${invoice.paidAmount}`,
-      oldValue: oldVal,
-      newValue: JSON.stringify(invoice),
+      entityId: safeId,
+      details: `${isNew ? 'تسجيل فاتورة مورد' : 'تعديل فاتورة مورد'}: ${payload.supplierName} - مدفوع ${payload.paidAmount}`.slice(0, 1000),
+      oldValue: !isNew ? truncateStr(JSON.stringify(prev.data())) : undefined,
+      newValue: truncateStr(JSON.stringify(payload)),
     });
   }
 
   public async deleteInvoice(id: string, userId: string, userName: string): Promise<void> {
-    const invoices = this.getItem<SupplierInvoice[]>(STORAGE_KEYS.INVOICES, []);
-    const target = invoices.find(i => i.id === id);
-    if (!target) return;
+    const safeId = sanitizeId(id, 'inv');
+    const ref = doc(db, COLLECTIONS.INVOICES, safeId);
+    const prev = await getDoc(ref);
+    if (!prev.exists()) return;
+    const target = prev.data() as SupplierInvoice;
 
-    const remaining = invoices.filter(i => i.id !== id);
-    this.setItem(STORAGE_KEYS.INVOICES, remaining);
+    try {
+      await deleteDoc(ref);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.INVOICES}/${safeId}`);
+    }
 
-    await this.addAuditLog({
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'delete',
       entityType: 'invoice',
-      entityId: id,
-      details: `حذف فاتورة مورد: ${target.supplierName}`,
-      oldValue: JSON.stringify(target),
+      entityId: safeId,
+      details: `حذف فاتورة مورد: ${target.supplierName}`.slice(0, 1000),
+      oldValue: truncateStr(JSON.stringify(target)),
     });
   }
 
   // --- DAILY CLOSING ---
   public async getAllClosings(): Promise<DailyClosing[]> {
-    return this.getItem<DailyClosing[]>(STORAGE_KEYS.CLOSINGS, []);
+    try {
+      const q = query(collection(db, COLLECTIONS.CLOSINGS), limit(500));
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as DailyClosing);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.CLOSINGS);
+    }
   }
 
   public async getDailyClosing(date: string): Promise<DailyClosing | null> {
-    const closings = await this.getAllClosings();
-    const found = closings.find(c => c.date === date);
-    if (found) return found;
+    try {
+      const safeDate = sanitizeId(date, 'day');
+      const snap = await getDoc(doc(db, COLLECTIONS.CLOSINGS, safeDate));
+      if (snap.exists()) return snap.data() as DailyClosing;
 
-    // Calculate current live day metrics
-    const operations = await this.getOperations();
-    const collections = await this.getCollections();
-    const expenses = await this.getExpenses();
-    const invoices = await this.getInvoices();
+      const [operations, collections, expenses, invoices] = await Promise.all([
+        this.getOperations(),
+        this.getCollections(),
+        this.getExpenses(),
+        this.getInvoices(),
+      ]);
 
-    return calculateDailyClosing(date, operations, collections, expenses, invoices);
+      return calculateDailyClosing(date, operations, collections, expenses, invoices);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${COLLECTIONS.CLOSINGS}/${date}`);
+    }
   }
 
   public async saveDailyClosing(closing: DailyClosing, userId: string, userName: string): Promise<void> {
-    const closings = await this.getAllClosings();
-    const idx = closings.findIndex(c => c.date === closing.date);
-    if (idx >= 0) {
-      closings[idx] = closing;
-    } else {
-      closings.push(closing);
-    }
-    this.setItem(STORAGE_KEYS.CLOSINGS, closings);
+    const safeDate = sanitizeId(closing.date, 'day');
+    const payload = stripUndefined({
+      ...closing,
+      date: String(closing.date || safeDate).slice(0, 20),
+      isClosed: Boolean(closing.isClosed),
+      totalSales: Number(closing.totalSales) || 0,
+      cashSales: Number(closing.cashSales) || 0,
+      creditSales: Number(closing.creditSales) || 0,
+      totalCollections: Number(closing.totalCollections) || 0,
+      totalExpenses: Number(closing.totalExpenses) || 0,
+      totalInvoices: Number(closing.totalInvoices) || 0,
+      dailyNetResult: Number(closing.dailyNetResult) || 0,
+      cashInDrawer: Number(closing.cashInDrawer) || 0,
+      outstandingCredit: Number(closing.outstandingCredit) || 0,
+      notes: closing.notes ? String(closing.notes).slice(0, 1000) : undefined,
+    });
 
-    await this.addAuditLog({
+    try {
+      await setDoc(doc(db, COLLECTIONS.CLOSINGS, safeDate), payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.CLOSINGS}/${safeDate}`);
+    }
+
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: closing.isClosed ? 'close_day' : 'reopen_day',
       entityType: 'closing',
-      entityId: closing.date,
-      details: closing.isClosed
+      entityId: safeDate,
+      details: (closing.isClosed
         ? `إقفال حسابات يومية تاريخ: ${closing.date} (صافي: ${closing.dailyNetResult} / درج: ${closing.cashInDrawer})`
-        : `إعادة فتح يومية تاريخ: ${closing.date}`,
-      newValue: JSON.stringify(closing),
+        : `إعادة فتح يومية تاريخ: ${closing.date}`
+      ).slice(0, 1000),
+      newValue: truncateStr(JSON.stringify(payload)),
     });
   }
 
   // --- AUDIT LOG ---
   public async getAuditLogs(): Promise<AuditLog[]> {
-    const logs = this.getItem<AuditLog[]>(STORAGE_KEYS.AUDIT, []);
-    return logs.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.AUDIT),
+        orderBy('timestamp', 'desc'),
+        limit(200)
+      );
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as AuditLog);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.AUDIT);
+    }
   }
 
   public async addAuditLog(entry: Omit<AuditLog, 'id' | 'timestamp'>): Promise<void> {
-    const logs = this.getItem<AuditLog[]>(STORAGE_KEYS.AUDIT, []);
-    const newLog: AuditLog = {
-      ...entry,
-      id: 'aud_' + Math.random().toString(36).substring(2, 9),
+    const id = `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const newLog = stripUndefined({
+      id,
       timestamp: new Date().toISOString(),
-    };
-    logs.unshift(newLog);
-    if (logs.length > 2000) logs.length = 2000;
-    this.setItem(STORAGE_KEYS.AUDIT, logs);
+      userId: String(entry.userId || 'system').slice(0, 128),
+      userName: String(entry.userName || 'system').slice(0, 160),
+      action: entry.action,
+      entityType: entry.entityType,
+      entityId: String(entry.entityId || 'unknown').slice(0, 128),
+      details: String(entry.details || '').slice(0, 1000),
+      oldValue: truncateStr(entry.oldValue),
+      newValue: truncateStr(entry.newValue),
+    });
+
+    try {
+      await setDoc(doc(db, COLLECTIONS.AUDIT, id), newLog);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `${COLLECTIONS.AUDIT}/${id}`);
+    }
+  }
+
+  private async safeAddAuditLog(entry: Omit<AuditLog, 'id' | 'timestamp'>): Promise<void> {
+    try {
+      await this.addAuditLog(entry);
+    } catch (e) {
+      console.warn('Non-fatal audit log error:', e);
+    }
   }
 
   // --- NOTIFICATIONS ---
   public async getNotifications(): Promise<LoginNotification[]> {
-    const notifs = this.getItem<LoginNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
-    return notifs.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-  }
-
-  public async addNotification(notif: Omit<LoginNotification, 'id' | 'timestamp' | 'read'>): Promise<void> {
-    const notifs = this.getItem<LoginNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
-    const item: LoginNotification = {
-      ...notif,
-      id: 'notif_' + Math.random().toString(36).substring(2, 9),
-      timestamp: new Date().toISOString(),
-      read: false,
-    };
-    notifs.unshift(item);
-    if (notifs.length > 50) notifs.length = 50;
-    this.setItem(STORAGE_KEYS.NOTIFICATIONS, notifs);
-  }
-
-  public async markNotificationAsRead(id: string): Promise<void> {
-    const notifs = this.getItem<LoginNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
-    const target = notifs.find(n => n.id === id);
-    if (target) {
-      target.read = true;
-      this.setItem(STORAGE_KEYS.NOTIFICATIONS, notifs);
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.NOTIFICATIONS),
+        orderBy('timestamp', 'desc'),
+        limit(50)
+      );
+      const snap = await getDocs(q);
+      return snap.docs.map(d => d.data() as LoginNotification);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.NOTIFICATIONS);
     }
   }
 
+  public async addNotification(notif: Omit<LoginNotification, 'id' | 'timestamp' | 'read'>): Promise<void> {
+    const id = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const item = stripUndefined({
+      id,
+      customerId: notif.customerId ? sanitizeId(notif.customerId, 'cust') : undefined,
+      userName: String(notif.userName || '').slice(0, 160),
+      userRole: notif.userRole === 'admin' ? 'admin' : 'customer',
+      timestamp: new Date().toISOString(),
+      read: false,
+      ipOrDevice: notif.ipOrDevice ? String(notif.ipOrDevice).slice(0, 200) : undefined,
+    });
+
+    try {
+      await setDoc(doc(db, COLLECTIONS.NOTIFICATIONS, id), item);
+    } catch (error) {
+      console.warn('Non-fatal notification error:', error);
+    }
+  }
+
+  public async markNotificationAsRead(id: string): Promise<void> {
+    const safeId = sanitizeId(id, 'notif');
+    const ref = doc(db, COLLECTIONS.NOTIFICATIONS, safeId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    await setDoc(ref, { ...snap.data(), read: true });
+  }
+
   public async markAllNotificationsAsRead(): Promise<void> {
-    const notifs = this.getItem<LoginNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
-    notifs.forEach(n => (n.read = true));
-    this.setItem(STORAGE_KEYS.NOTIFICATIONS, notifs);
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.NOTIFICATIONS),
+        where('read', '==', false),
+        limit(50)
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) return;
+      const batch = writeBatch(db);
+      snap.docs.forEach(d => {
+        batch.set(d.ref, { ...d.data(), read: true });
+      });
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, COLLECTIONS.NOTIFICATIONS);
+    }
   }
 
   // --- SETTINGS ---
   public async getSettings(): Promise<AppSettings> {
-    return this.getItem<AppSettings>(STORAGE_KEYS.SETTINGS, DEFAULT_SETTINGS);
+    try {
+      const snap = await getDoc(doc(db, COLLECTIONS.SETTINGS, 'app'));
+      if (snap.exists()) {
+        return {
+          ...DEFAULT_SETTINGS,
+          ...(snap.data() as AppSettings),
+        };
+      }
+      return DEFAULT_SETTINGS;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${COLLECTIONS.SETTINGS}/app`);
+    }
   }
 
   public async saveSettings(settings: AppSettings, userId: string, userName: string): Promise<void> {
-    this.setItem(STORAGE_KEYS.SETTINGS, settings);
-    await this.addAuditLog({
+    const normalized = normalizeSettingsForDb(settings);
+    try {
+      await setDoc(doc(db, COLLECTIONS.SETTINGS, 'app'), normalized);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.SETTINGS}/app`);
+    }
+
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'update',
       entityType: 'settings',
       entityId: 'app_settings',
       details: 'تحديث إعدادات المنشأة وترويسة المطبوعات',
-      newValue: JSON.stringify(settings),
+      newValue: truncateStr(JSON.stringify(normalized)),
     });
   }
 
   // --- BACKUP & RESTORE ---
   public async exportAllData(): Promise<any> {
-    localStorage.setItem(STORAGE_KEYS.LAST_BACKUP, new Date().toISOString());
+    safeSetLocal(LOCAL_KEYS.LAST_BACKUP, new Date().toISOString());
+    const [users, customers, operations, collections, expenses, invoices, closings, settings, auditLogs] =
+      await Promise.all([
+        this.getUsers(),
+        this.getCustomers(),
+        this.getOperations(),
+        this.getCollections(),
+        this.getExpenses(),
+        this.getInvoices(),
+        this.getAllClosings(),
+        this.getSettings(),
+        this.getAuditLogs(),
+      ]);
+
     return {
-      version: '2.0-production',
+      version: '3.0-firestore',
       exportedAt: new Date().toISOString(),
-      users: await this.getUsers(),
-      customers: await this.getCustomers(),
-      operations: await this.getOperations(),
-      collections: await this.getCollections(),
-      expenses: await this.getExpenses(),
-      invoices: await this.getInvoices(),
-      closings: await this.getAllClosings(),
-      settings: await this.getSettings(),
-      auditLogs: await this.getAuditLogs(),
+      users,
+      customers,
+      operations,
+      collections,
+      expenses,
+      invoices,
+      closings,
+      settings,
+      auditLogs,
     };
   }
 
   public async importAllData(data: any, userId: string, userName: string): Promise<void> {
-    if (!data) {
+    if (!data || typeof data !== 'object') {
       throw new Error('ملف النسخة الاحتياطية غير صالح.');
     }
 
-    if (Array.isArray(data.users)) this.setItem(STORAGE_KEYS.USERS, data.users);
-    if (Array.isArray(data.customers)) this.setItem(STORAGE_KEYS.CUSTOMERS, data.customers);
-    if (Array.isArray(data.operations)) this.setItem(STORAGE_KEYS.OPERATIONS, data.operations);
-    if (Array.isArray(data.collections)) this.setItem(STORAGE_KEYS.COLLECTIONS, data.collections);
-    if (Array.isArray(data.expenses)) this.setItem(STORAGE_KEYS.EXPENSES, data.expenses);
-    if (Array.isArray(data.invoices)) this.setItem(STORAGE_KEYS.INVOICES, data.invoices);
-    if (Array.isArray(data.closings)) this.setItem(STORAGE_KEYS.CLOSINGS, data.closings);
-    if (data.settings) this.setItem(STORAGE_KEYS.SETTINGS, data.settings);
-    localStorage.setItem(STORAGE_KEYS.SETUP_DONE, 'true');
+    const writeOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
-    await this.addAuditLog({
+    if (Array.isArray(data.users)) {
+      for (const u of data.users as User[]) {
+        const norm = normalizeUserForDb(u);
+        writeOps.push(b => b.set(doc(db, COLLECTIONS.USERS, norm.id), norm));
+      }
+    }
+
+    if (Array.isArray(data.customers)) {
+      for (const c of data.customers as Customer[]) {
+        const norm = normalizeCustomerForDb(c);
+        writeOps.push(b => b.set(doc(db, COLLECTIONS.CUSTOMERS, norm.id), norm));
+        const userPayload = buildCustomerUserPayload(norm as Customer);
+        if (userPayload) {
+          writeOps.push(b => b.set(doc(db, COLLECTIONS.USERS, userPayload.id), normalizeUserForDb(userPayload)));
+        }
+      }
+    }
+
+    if (Array.isArray(data.operations)) {
+      for (const op of data.operations as Operation[]) {
+        const safeId = sanitizeId(op.id, 'op');
+        writeOps.push(b => b.set(doc(db, COLLECTIONS.OPERATIONS, safeId), stripUndefined({ ...op, id: safeId })));
+      }
+    }
+
+    if (Array.isArray(data.collections)) {
+      for (const col of data.collections as Collection[]) {
+        const safeId = sanitizeId(col.id, 'col');
+        writeOps.push(b => b.set(doc(db, COLLECTIONS.COLLECTIONS, safeId), stripUndefined({ ...col, id: safeId })));
+      }
+    }
+
+    if (Array.isArray(data.expenses)) {
+      for (const exp of data.expenses as Expense[]) {
+        const safeId = sanitizeId(exp.id, 'exp');
+        writeOps.push(b => b.set(doc(db, COLLECTIONS.EXPENSES, safeId), stripUndefined({ ...exp, id: safeId })));
+      }
+    }
+
+    if (Array.isArray(data.invoices)) {
+      for (const inv of data.invoices as SupplierInvoice[]) {
+        const safeId = sanitizeId(inv.id, 'inv');
+        writeOps.push(b => b.set(doc(db, COLLECTIONS.INVOICES, safeId), stripUndefined({ ...inv, id: safeId })));
+      }
+    }
+
+    if (Array.isArray(data.closings)) {
+      for (const cl of data.closings as DailyClosing[]) {
+        const safeDate = sanitizeId(cl.date, 'day');
+        writeOps.push(b => b.set(doc(db, COLLECTIONS.CLOSINGS, safeDate), stripUndefined({ ...cl })));
+      }
+    }
+
+    if (data.settings) {
+      const normalizedSettings = normalizeSettingsForDb(data.settings as AppSettings);
+      writeOps.push(b => b.set(doc(db, COLLECTIONS.SETTINGS, 'app'), normalizedSettings));
+      writeOps.push(b =>
+        b.set(doc(db, COLLECTIONS.META, 'setup'), {
+          isSetup: true,
+          businessName: normalizedSettings.businessName || 'المؤسسة التجارية',
+          createdAt: new Date().toISOString(),
+        })
+      );
+    }
+
+    try {
+      await commitInChunks(writeOps, 300);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'importAllData');
+    }
+
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'update',
@@ -906,15 +1349,36 @@ class ProductionStorageService implements IStorageService {
   }
 
   public async clearAllData(userId: string, userName: string): Promise<void> {
-    this.setItem(STORAGE_KEYS.CUSTOMERS, []);
-    this.setItem(STORAGE_KEYS.OPERATIONS, []);
-    this.setItem(STORAGE_KEYS.COLLECTIONS, []);
-    this.setItem(STORAGE_KEYS.EXPENSES, []);
-    this.setItem(STORAGE_KEYS.INVOICES, []);
-    this.setItem(STORAGE_KEYS.CLOSINGS, []);
-    this.setItem(STORAGE_KEYS.NOTIFICATIONS, []);
+    const colNames = [
+      COLLECTIONS.CUSTOMERS,
+      COLLECTIONS.OPERATIONS,
+      COLLECTIONS.COLLECTIONS,
+      COLLECTIONS.EXPENSES,
+      COLLECTIONS.INVOICES,
+      COLLECTIONS.CLOSINGS,
+      COLLECTIONS.NOTIFICATIONS,
+      COLLECTIONS.USERS,
+      COLLECTIONS.AUDIT,
+    ];
 
-    await this.addAuditLog({
+    try {
+      const deleteOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      for (const colName of colNames) {
+        const snap = await getDocs(query(collection(db, colName), limit(500)));
+        snap.docs.forEach(d => {
+          deleteOps.push(b => b.delete(d.ref));
+        });
+      }
+      deleteOps.push(b => b.delete(doc(db, COLLECTIONS.META, 'setup')));
+      deleteOps.push(b => b.delete(doc(db, COLLECTIONS.SETTINGS, 'app')));
+
+      await commitInChunks(deleteOps, 350);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, 'clearAllData');
+    }
+
+    // Best-effort log after wipe if needed (kept quiet if user immediately re-initializes)
+    await this.safeAddAuditLog({
       userId,
       userName,
       action: 'delete',
@@ -926,4 +1390,4 @@ class ProductionStorageService implements IStorageService {
 }
 
 // Export singleton instance of storage service
-export const storageService: IStorageService = new ProductionStorageService();
+export const storageService: IStorageService = new FirestoreStorageService();

@@ -1,0 +1,254 @@
+{
+  "entities": {
+    "MetaSetup": {
+      "title": "MetaSetup",
+      "description": "Tracks one-time system initialization state across all devices.",
+      "type": "object",
+      "properties": {
+        "isSetup": { "type": "boolean", "description": "True after owner finishes initial setup." },
+        "businessName": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["isSetup", "businessName", "createdAt"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Login account for admin or customer (password stored salted SHA-256 hash).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 80 },
+        "passwordHash": { "type": "string", "maxLength": 128 },
+        "salt": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin", "customer"] },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "lastLoginAt": { "type": "string", "maxLength": 64 },
+        "mustChangePassword": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "suspended"] }
+      },
+      "required": ["id", "username", "passwordHash", "salt", "role", "name", "createdAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer profile and account metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 240 },
+        "initialBalance": { "type": "number" },
+        "currentBalance": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "hasLoginAccount": { "type": "boolean" },
+        "username": { "type": "string", "maxLength": 80 },
+        "passwordHash": { "type": "string", "maxLength": 128 },
+        "salt": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "plainPasswordPreview": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "name", "initialBalance", "currentBalance", "createdAt", "updatedAt", "status"]
+    },
+    "Operation": {
+      "title": "Operation",
+      "description": "Daily sales operation row.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "rowNumber": { "type": "number" },
+        "cartVehicle": { "type": "string", "maxLength": 80 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "quantity": { "type": "number" },
+        "price": { "type": "number" },
+        "total": { "type": "number" },
+        "type": { "type": "string", "enum": ["credit", "cash"] },
+        "date": { "type": "string", "maxLength": 20 },
+        "time": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdByUserId": { "type": "string", "maxLength": 128 },
+        "createdByUserName": { "type": "string", "maxLength": 160 },
+        "dayLocked": { "type": "boolean" }
+      },
+      "required": ["id", "rowNumber", "cartVehicle", "customerId", "customerName", "description", "quantity", "price", "total", "type", "date", "time", "createdAt", "createdByUserId", "createdByUserName"]
+    },
+    "Collection": {
+      "title": "Collection",
+      "description": "Customer payment collection voucher.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 20 },
+        "time": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "receiptNumber": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdByUserId": { "type": "string", "maxLength": 128 },
+        "createdByUserName": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "customerId", "customerName", "amount", "date", "time", "createdAt", "createdByUserId", "createdByUserName"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Daily business expense entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdByUserId": { "type": "string", "maxLength": 128 },
+        "createdByUserName": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "category", "amount", "date", "createdAt", "createdByUserId", "createdByUserName"]
+    },
+    "SupplierInvoice": {
+      "title": "SupplierInvoice",
+      "description": "Supplier invoice record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supplierName": { "type": "string", "maxLength": 160 },
+        "invoiceNumber": { "type": "string", "maxLength": 80 },
+        "amount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdByUserId": { "type": "string", "maxLength": 128 },
+        "createdByUserName": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "supplierName", "amount", "paidAmount", "date", "createdAt", "createdByUserId", "createdByUserName"]
+    },
+    "DailyClosing": {
+      "title": "DailyClosing",
+      "description": "Daily closing summary and lock flag keyed by YYYY-MM-DD.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "maxLength": 20 },
+        "isClosed": { "type": "boolean" },
+        "closedAt": { "type": "string", "maxLength": 64 },
+        "closedByUserId": { "type": "string", "maxLength": 128 },
+        "closedByUserName": { "type": "string", "maxLength": 160 },
+        "totalSales": { "type": "number" },
+        "cashSales": { "type": "number" },
+        "creditSales": { "type": "number" },
+        "totalCollections": { "type": "number" },
+        "totalExpenses": { "type": "number" },
+        "totalInvoices": { "type": "number" },
+        "dailyNetResult": { "type": "number" },
+        "cashInDrawer": { "type": "number" },
+        "outstandingCredit": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["date", "isClosed", "totalSales", "cashSales", "creditSales", "totalCollections", "totalExpenses", "totalInvoices", "dailyNetResult", "cashInDrawer", "outstandingCredit"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Audit trail of system actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "action": { "type": "string", "enum": ["create", "update", "delete", "close_day", "reopen_day", "password_change", "login"] },
+        "entityType": { "type": "string", "enum": ["operation", "collection", "expense", "invoice", "customer", "user", "closing", "settings"] },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "oldValue": { "type": "string", "maxLength": 8000 },
+        "newValue": { "type": "string", "maxLength": 8000 }
+      },
+      "required": ["id", "timestamp", "userId", "userName", "action", "entityType", "entityId", "details"]
+    },
+    "LoginNotification": {
+      "title": "LoginNotification",
+      "description": "Admin notification recorded when a customer logs in.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "userRole": { "type": "string", "enum": ["admin", "customer"] },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "read": { "type": "boolean" },
+        "ipOrDevice": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["id", "userName", "userRole", "timestamp", "read"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Business info and A5 print settings.",
+      "type": "object",
+      "properties": {
+        "businessName": { "type": "string", "maxLength": 160 },
+        "businessSubtitle": { "type": "string", "maxLength": 240 },
+        "phone": { "type": "string", "maxLength": 60 },
+        "address": { "type": "string", "maxLength": 240 },
+        "currency": { "type": "string", "maxLength": 20 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "a5PrintHeader": { "type": "string", "maxLength": 400 },
+        "a5PrintFooter": { "type": "string", "maxLength": 600 },
+        "expenseCategories": { "type": "array" }
+      },
+      "required": ["businessName", "businessSubtitle", "phone", "address", "currency", "a5PrintHeader", "a5PrintFooter", "expenseCategories"]
+    }
+  },
+  "firestore": {
+    "/meta/{docId}": {
+      "schema": { "$ref": "#/entities/MetaSetup" },
+      "description": "System initialization sentinel document (/meta/setup)."
+    },
+    "/settings/{docId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Global application and print settings (/settings/app)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Admin and customer authentication credentials (salted SHA-256 hashes)."
+    },
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer records and account metadata."
+    },
+    "/operations/{operationId}": {
+      "schema": { "$ref": "#/entities/Operation" },
+      "description": "Daily sales operations."
+    },
+    "/collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/Collection" },
+      "description": "Customer payment collections."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Business expense records."
+    },
+    "/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/SupplierInvoice" },
+      "description": "Supplier invoice records."
+    },
+    "/closings/{closingId}": {
+      "schema": { "$ref": "#/entities/DailyClosing" },
+      "description": "Daily closing summaries keyed by YYYY-MM-DD."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "System audit log entries."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/LoginNotification" },
+      "description": "Customer login notifications for admin."
+    }
+  }
+}

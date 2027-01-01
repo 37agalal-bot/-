@@ -82,7 +82,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
 
   return (
     <div
-      className="min-h-screen bg-[#F4F6FB] flex flex-col items-center justify-between p-4 sm:p-6"
+      className="min-h-dvh pt-safe pb-safe bg-[#F4F6FB] flex flex-col items-center justify-between p-4 sm:p-6"
       dir="rtl"
     >
       {/* Top spacer to keep login card vertically centered */}

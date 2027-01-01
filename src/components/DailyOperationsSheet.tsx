@@ -95,6 +95,7 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
   const [showQuickCustomerAdd, setShowQuickCustomerAdd] = useState(false);
   const [newCustName, setNewCustName] = useState('');
   const [newCustPhone, setNewCustPhone] = useState('');
+  const [isQuickAdding, setIsQuickAdding] = useState(false);
   const [formError, setFormError] = useState('');
 
   const vehicleOptions = useMemo(() => {
@@ -198,10 +199,11 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
   }, [operations, searchTerm, selectedVehicle, selectedCustomerFilter, selectedTypeFilter, sortField, sortOrder]);
 
   const totalPages = Math.ceil(filteredOperations.length / pageSize) || 1;
+  const safeCurrentPage = Math.min(currentPage, totalPages);
   const paginatedOperations = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safeCurrentPage - 1) * pageSize;
     return filteredOperations.slice(start, start + pageSize);
-  }, [filteredOperations, currentPage, pageSize]);
+  }, [filteredOperations, safeCurrentPage, pageSize]);
 
   const summary = useMemo(() => {
     let totalQty = 0;
@@ -228,12 +230,19 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
       setFormError('يرجى إدخال اسم العميل الجديد.');
       return;
     }
-    const created = await onAddNewCustomerQuick(newCustName.trim(), newCustPhone.trim());
-    setFormCustomerId(created.id);
-    setNewCustName('');
-    setNewCustPhone('');
-    setShowQuickCustomerAdd(false);
-    setFormError('');
+    setIsQuickAdding(true);
+    try {
+      const created = await onAddNewCustomerQuick(newCustName.trim(), newCustPhone.trim());
+      setFormCustomerId(created.id);
+      setNewCustName('');
+      setNewCustPhone('');
+      setShowQuickCustomerAdd(false);
+      setFormError('');
+    } catch (err: any) {
+      setFormError(err?.message || 'تعذر إضافة العميل الجديد.');
+    } finally {
+      setIsQuickAdding(false);
+    }
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
@@ -295,6 +304,8 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
     try {
       await onSaveOperation(operationToSave);
       setIsModalOpen(false);
+    } catch (err: any) {
+      setFormError(err?.message || 'حدث خطأ أثناء حفظ العملية.');
     } finally {
       setIsSaving(false);
     }
@@ -696,16 +707,16 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
         {totalPages > 1 && (
           <div className="px-4 py-3 bg-[#F8FAFD] flex items-center justify-between text-xs text-[#4B5870]">
             <span className="num-tabular">
-              {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, filteredOperations.length)} من {filteredOperations.length}
+              {(safeCurrentPage - 1) * pageSize + 1}–{Math.min(safeCurrentPage * pageSize, filteredOperations.length)} من {filteredOperations.length}
             </span>
             <div className="flex items-center gap-1">
-              <Button variant="secondary" size="sm" disabled={currentPage === 1} onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}>
+              <Button variant="secondary" size="sm" disabled={safeCurrentPage === 1} onClick={() => setCurrentPage(Math.max(safeCurrentPage - 1, 1))}>
                 السابق
               </Button>
               <span className="px-2 font-semibold num-tabular">
-                {currentPage} / {totalPages}
+                {safeCurrentPage} / {totalPages}
               </span>
-              <Button variant="secondary" size="sm" disabled={currentPage === totalPages} onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}>
+              <Button variant="secondary" size="sm" disabled={safeCurrentPage === totalPages} onClick={() => setCurrentPage(Math.min(safeCurrentPage + 1, totalPages))}>
                 التالي
               </Button>
             </div>
@@ -834,7 +845,7 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
                         onChange={e => setNewCustPhone(e.target.value)}
                         className="bg-white flex-1 h-10 px-3 rounded-xl text-sm num-tabular"
                       />
-                      <Button variant="primary" size="md" onClick={handleQuickAddCustomer}>
+                      <Button variant="primary" size="md" loading={isQuickAdding} onClick={handleQuickAddCustomer}>
                         إضافة
                       </Button>
                     </div>

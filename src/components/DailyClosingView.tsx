@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Lock,
   Unlock,
@@ -15,7 +15,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { Operation, Collection, Expense, SupplierInvoice, DailyClosing, User } from '../types/index.ts';
-import { formatDateDMY, formatCurrency, formatNumber, calculateDailyClosing } from '../utils/calculations.ts';
+import { formatDateDMY, formatCurrency, formatNumber, calculateDailyClosing, toISODateString } from '../utils/calculations.ts';
 import { PrintPreviewModal } from './PrintPreviewModal.tsx';
 import { PrintDocumentData } from '../utils/printEngine.ts';
 import { Button, SummaryCard, PageHeader } from './ui/DesignSystem.tsx';
@@ -53,6 +53,10 @@ export const DailyClosingView: React.FC<DailyClosingViewProps> = ({
   const [activePrintDocument, setActivePrintDocument] = useState<PrintDocumentData | null>(null);
   const [isToggling, setIsToggling] = useState(false);
 
+  useEffect(() => {
+    setClosingNotes(closing.notes || '');
+  }, [selectedDate, closing.notes]);
+
   const liveMetrics = useMemo(
     () => calculateDailyClosing(selectedDate, operations, collections, expenses, invoices, closing),
     [selectedDate, operations, collections, expenses, invoices, closing]
@@ -60,11 +64,12 @@ export const DailyClosingView: React.FC<DailyClosingViewProps> = ({
 
   const past7DaysData = useMemo(() => {
     const list = [];
-    const base = new Date(selectedDate);
+    const [y, m, dayNum] = selectedDate.split('-').map(Number);
+    const base = new Date(y, (m || 1) - 1, dayNum || 1);
     for (let i = 6; i >= 0; i--) {
       const d = new Date(base);
       d.setDate(base.getDate() - i);
-      const iso = d.toISOString().split('T')[0];
+      const iso = toISODateString(d);
       const metrics = calculateDailyClosing(iso, operations, collections, expenses, invoices);
       list.push({
         date: iso,
@@ -79,7 +84,13 @@ export const DailyClosingView: React.FC<DailyClosingViewProps> = ({
 
   const topCustomers = useMemo(() => {
     const map = new Map<string, { name: string; total: number; count: number }>();
-    const filteredOps = periodRange === 'day' ? operations.filter(o => o.date === selectedDate) : operations;
+    let filteredOps = operations;
+    if (periodRange === 'day') {
+      filteredOps = operations.filter(o => o.date === selectedDate);
+    } else if (periodRange === 'week') {
+      const weekDates = new Set(past7DaysData.map(d => d.date));
+      filteredOps = operations.filter(o => weekDates.has(o.date));
+    }
     for (const op of filteredOps) {
       const existing = map.get(op.customerId) || { name: op.customerName, total: 0, count: 0 };
       existing.total += op.total;
@@ -87,7 +98,7 @@ export const DailyClosingView: React.FC<DailyClosingViewProps> = ({
       map.set(op.customerId, existing);
     }
     return Array.from(map.values()).sort((a, b) => b.total - a.total).slice(0, 5);
-  }, [operations, selectedDate, periodRange]);
+  }, [operations, selectedDate, periodRange, past7DaysData]);
 
   const maxCustomerSales = topCustomers[0]?.total || 1;
   const maxChartBar = Math.max(...past7DaysData.map(d => Math.max(d.sales, d.expenses)), 1);

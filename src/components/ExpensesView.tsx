@@ -9,6 +9,7 @@ import {
   Trash2,
   Edit2,
   X,
+  AlertCircle,
 } from 'lucide-react';
 import { Expense, SupplierInvoice, User as AuthUser } from '../types/index.ts';
 import { formatDateDMY, formatCurrency } from '../utils/calculations.ts';
@@ -57,6 +58,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
   const [editingInvoice, setEditingInvoice] = useState<SupplierInvoice | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [expenseError, setExpenseError] = useState('');
+  const [invoiceError, setInvoiceError] = useState('');
 
   const [formExpenseCategory, setFormExpenseCategory] = useState(expenseCategories[0] || 'نقل ومشال');
   const [formExpenseAmount, setFormExpenseAmount] = useState<number | string>('');
@@ -108,7 +111,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   );
 
   const totalInvoicesPaidToday = useMemo(
-    () => filteredInvoices.reduce((sum, inv) => sum + (Number(inv.paidAmount || inv.amount) || 0), 0),
+    () =>
+      filteredInvoices.reduce(
+        (sum, inv) =>
+          sum + (inv.paidAmount !== undefined && inv.paidAmount !== null ? Number(inv.paidAmount) : Number(inv.amount) || 0),
+        0
+      ),
     [filteredInvoices]
   );
 
@@ -118,6 +126,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setFormExpenseAmount('');
     setFormExpenseNotes('');
     setFormExpenseDate(selectedDate);
+    setExpenseError('');
     setIsExpenseModalOpen(true);
   };
 
@@ -127,13 +136,18 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setFormExpenseAmount(exp.amount);
     setFormExpenseNotes(exp.notes || '');
     setFormExpenseDate(exp.date);
+    setExpenseError('');
     setIsExpenseModalOpen(true);
   };
 
   const handleExpenseSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setExpenseError('');
     const amt = Number(formExpenseAmount) || 0;
-    if (amt <= 0) return;
+    if (amt <= 0) {
+      setExpenseError('المبلغ يجب أن يكون أكبر من الصفر.');
+      return;
+    }
 
     setIsSaving(true);
     try {
@@ -148,6 +162,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         createdByUserName: currentUser?.name || 'المشرف',
       });
       setIsExpenseModalOpen(false);
+    } catch (err: any) {
+      setExpenseError(err?.message || 'حدث خطأ أثناء حفظ المصروف.');
     } finally {
       setIsSaving(false);
     }
@@ -161,6 +177,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setFormInvoicePaidAmount('');
     setFormInvoiceNotes('');
     setFormInvoiceDate(selectedDate);
+    setInvoiceError('');
     setIsInvoiceModalOpen(true);
   };
 
@@ -172,14 +189,19 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setFormInvoicePaidAmount(inv.paidAmount);
     setFormInvoiceNotes(inv.notes || '');
     setFormInvoiceDate(inv.date);
+    setInvoiceError('');
     setIsInvoiceModalOpen(true);
   };
 
   const handleInvoiceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setInvoiceError('');
     const amt = Number(formInvoiceAmount) || 0;
     const paid = formInvoicePaidAmount === '' ? amt : Number(formInvoicePaidAmount);
-    if (amt <= 0) return;
+    if (amt <= 0) {
+      setInvoiceError('إجمالي الفاتورة يجب أن يكون أكبر من الصفر.');
+      return;
+    }
 
     setIsSaving(true);
     try {
@@ -196,6 +218,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         createdByUserName: currentUser?.name || 'المشرف',
       });
       setIsInvoiceModalOpen(false);
+    } catch (err: any) {
+      setInvoiceError(err?.message || 'حدث خطأ أثناء حفظ فاتورة المورد.');
     } finally {
       setIsSaving(false);
     }
@@ -441,7 +465,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                         {formatCurrency(inv.amount, currency)}
                       </td>
                       <td className="py-3 px-4 text-center num-tabular font-bold text-[#4A2766] bg-[#F2EBF7]/45 whitespace-nowrap">
-                        {formatCurrency(inv.paidAmount || inv.amount, currency)}
+                        {formatCurrency(
+                          inv.paidAmount !== undefined && inv.paidAmount !== null ? Number(inv.paidAmount) : Number(inv.amount) || 0,
+                          currency
+                        )}
                       </td>
                       <td className="py-3 px-4 text-center num-tabular text-[#4B5870] whitespace-nowrap">
                         {formatDateDMY(inv.date)}
@@ -488,6 +515,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {expenseError && (
+              <div className="mb-4 p-3 rounded-xl bg-[#FCEEEF] text-[#89212C] text-xs font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{expenseError}</span>
+              </div>
+            )}
             <form onSubmit={handleExpenseSubmit} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-[#4B5870] mb-1.5">{ar.expenses.category}</label>
@@ -530,6 +563,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {invoiceError && (
+              <div className="mb-4 p-3 rounded-xl bg-[#FCEEEF] text-[#89212C] text-xs font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{invoiceError}</span>
+              </div>
+            )}
             <form onSubmit={handleInvoiceSubmit} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-[#4B5870] mb-1.5">{ar.expenses.supplierName}</label>

@@ -83,7 +83,6 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   currency,
   onSaveCustomer,
   onDeleteCustomer,
-  onSaveCustomerCredentials,
   onToggleStatus,
   onResetPassword,
   onImportBatch,
@@ -124,6 +123,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const [resetModalCustomer, setResetModalCustomer] = useState<Customer | null>(null);
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetError, setResetError] = useState('');
+  const [isResetting, setIsResetting] = useState(false);
 
   // Bulk Add Modal
   const [isBulkAddOpen, setIsBulkAddOpen] = useState(false);
@@ -227,12 +227,20 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     }
 
     const cleanUsername = formUsername.trim().toLowerCase();
+    if (formPassword && !cleanUsername) {
+      setFormError('يرجى إدخال اسم المستخدم عند تعيين كلمة مرور للعميل.');
+      return;
+    }
+
     if (cleanUsername) {
-      const duplicate = customers.some(
-        c => c.username?.toLowerCase() === cleanUsername && (!editingCustomer || c.id !== editingCustomer.id)
+      const duplicateCustomer = customers.some(
+        c => c.username?.trim().toLowerCase() === cleanUsername && (!editingCustomer || c.id !== editingCustomer.id)
       );
-      if (duplicate) {
-        setFormError('اسم المستخدم هذا مستخدم بالفعل لعميل آخر. اختر اسماً فريداً.');
+      const duplicateUser = users.some(
+        u => u.username?.trim().toLowerCase() === cleanUsername && (!editingCustomer || u.customerId !== editingCustomer.id)
+      );
+      if (duplicateCustomer || duplicateUser) {
+        setFormError('اسم المستخدم هذا مستخدم بالفعل لحساب آخر. اختر اسماً فريداً.');
         return;
       }
     }
@@ -252,6 +260,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       salt = generateSalt();
       passwordHash = await hashPassword(formPassword, salt);
       plainPasswordPreview = formPassword;
+    } else if (cleanUsername && !passwordHash) {
+      setFormError('يرجى تعيين كلمة مرور لتفعيل حساب دخول العميل.');
+      return;
     }
 
     setIsSaving(true);
@@ -268,7 +279,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         notes: formNotes.trim(),
         createdAt: editingCustomer ? editingCustomer.createdAt : now,
         updatedAt: now,
-        hasLoginAccount: Boolean(cleanUsername && (passwordHash || editingCustomer?.passwordHash)),
+        hasLoginAccount: Boolean(cleanUsername && passwordHash && salt),
         username: cleanUsername || undefined,
         passwordHash,
         salt,
@@ -276,17 +287,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         plainPasswordPreview,
       };
 
+      // storageService.saveCustomer atomically writes BOTH /customers/{id} and /users/usr_c_{id}
       await onSaveCustomer(customerToSave);
-
-      if (cleanUsername && passwordHash && salt) {
-        await onSaveCustomerCredentials(
-          customerToSave.id,
-          cleanUsername,
-          passwordHash,
-          salt,
-          plainPasswordPreview
-        );
-      }
 
       setIsCustomerModalOpen(false);
 
@@ -297,14 +299,20 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
           plainPassword: formPassword,
         });
       }
+    } catch (err: any) {
+      setFormError(err?.message || 'حدث خطأ أثناء حفظ بيانات العميل. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleToggleCustomerStatus = async (c: Customer) => {
-    const nextStatus: CustomerStatus = c.status === 'active' ? 'suspended' : 'active';
-    await onToggleStatus(c.id, nextStatus);
+    try {
+      const nextStatus: CustomerStatus = c.status === 'active' ? 'suspended' : 'active';
+      await onToggleStatus(c.id, nextStatus);
+    } catch {
+      showToast('تعذر تغيير حالة العميل حالياً.', 'error');
+    }
   };
 
   const handleOpenResetPassword = (c: Customer) => {
@@ -323,19 +331,29 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       return;
     }
 
-    const salt = generateSalt();
-    const hash = await hashPassword(resetNewPassword, salt);
-    await onResetPassword(resetModalCustomer.id, hash, salt, resetNewPassword);
+    setIsResetting(true);
+    try {
+      const salt = generateSalt();
+      const hash = await hashPassword(resetNewPassword, salt);
+      const exactUsername = (
+        resetModalCustomer.username || `user_${resetModalCustomer.id}`
+      ).trim().toLowerCase();
 
-    const updatedCustName = resetModalCustomer.name;
-    const username = resetModalCustomer.username || generateUsername(resetModalCustomer.name, []);
-    setResetModalCustomer(null);
+      await onResetPassword(resetModalCustomer.id, hash, salt, resetNewPassword);
 
-    setCreatedCredentialsModal({
-      customerName: updatedCustName,
-      username,
-      plainPassword: resetNewPassword,
-    });
+      const updatedCustName = resetModalCustomer.name;
+      setResetModalCustomer(null);
+
+      setCreatedCredentialsModal({
+        customerName: updatedCustName,
+        username: exactUsername,
+        plainPassword: resetNewPassword,
+      });
+    } catch (err: any) {
+      setResetError(err?.message || 'تعذر إعادة تعيين كلمة المرور حالياً.');
+    } finally {
+      setIsResetting(false);
+    }
   };
 
   const profileStatement = useMemo(() => {
@@ -403,11 +421,39 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     setActivePrintDocument(doc);
   };
 
-  const handleCopyPassword = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    showToast('تم نسخ كلمة المرور بنجاح.', 'success');
-    setTimeout(() => setCopiedId(null), 2000);
+  const safeCopyText = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleCopyPassword = async (id: string, text: string) => {
+    const ok = await safeCopyText(text);
+    if (ok) {
+      setCopiedId(id);
+      showToast('تم نسخ كلمة المرور بنجاح.', 'success');
+      setTimeout(() => setCopiedId(null), 2000);
+    } else {
+      showToast('تعذر النسخ تلقائياً، يمكنك تحديد النص ونسخه يدوياً.', 'info');
+    }
   };
 
   const handleExportCustomersExcel = async () => {
@@ -1077,7 +1123,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 <Button type="button" variant="secondary" size="sm" onClick={() => setResetModalCustomer(null)}>
                   إلغاء
                 </Button>
-                <Button type="submit" variant="purple" size="sm">
+                <Button type="submit" variant="purple" size="sm" loading={isResetting}>
                   تأكيد وحفظ
                 </Button>
               </div>
@@ -1128,12 +1174,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 size="sm"
                 className="flex-1"
                 icon={copiedId === 'modal_cred' ? Check : Copy}
-                onClick={() => {
+                onClick={async () => {
                   const text = `بيانات الدخول إلى حسابك لدى ${settings.businessName}:\nالعميل: ${createdCredentialsModal.customerName}\nاسم المستخدم: ${createdCredentialsModal.username}\nكلمة المرور: ${createdCredentialsModal.plainPassword}`;
-                  navigator.clipboard.writeText(text);
-                  setCopiedId('modal_cred');
-                  showToast('تم نسخ بيانات الدخول.', 'success');
-                  setTimeout(() => setCopiedId(null), 2000);
+                  const ok = await safeCopyText(text);
+                  if (ok) {
+                    setCopiedId('modal_cred');
+                    showToast('تم نسخ بيانات الدخول.', 'success');
+                    setTimeout(() => setCopiedId(null), 2000);
+                  } else {
+                    showToast('تعذر النسخ تلقائياً، يمكنك تحديد البيانات ونسخها يدوياً.', 'info');
+                  }
                 }}
               >
                 {copiedId === 'modal_cred' ? 'تم النسخ' : 'نسخ بيانات الدخول'}

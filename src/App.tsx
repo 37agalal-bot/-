@@ -14,6 +14,8 @@ import { FirstSetupScreen } from './components/FirstSetupScreen.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { ToastProvider, useToast } from './components/Toast.tsx';
 import { storageService } from './services/storage.ts';
+import { testConnection } from './firebase.ts';
+import { RefreshCw, WifiOff } from 'lucide-react';
 import {
   User,
   Customer,
@@ -32,6 +34,36 @@ import { toISODateString, calculateDailyClosing } from './utils/calculations.ts'
 import { ar } from './i18n/ar.ts';
 
 const SESSION_USER_KEY = 'app_ledger_active_user_v2';
+
+function safeGetSession(): string | null {
+  try {
+    return typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage.getItem(SESSION_USER_KEY)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSetSession(userId: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(SESSION_USER_KEY, userId);
+    }
+  } catch {
+    // Ignore storage denial in strict in-app browsers
+  }
+}
+
+function safeRemoveSession(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(SESSION_USER_KEY);
+    }
+  } catch {
+    // Ignore storage denial in strict in-app browsers
+  }
+}
 
 export default function App() {
   return (
@@ -62,19 +94,28 @@ function MainApp() {
   const [selectedDate, setSelectedDate] = useState<string>(toISODateString(new Date()));
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [connectionError, setConnectionError] = useState<string>('');
   const [quickAddOperationTrigger, setQuickAddOperationTrigger] = useState<boolean>(false);
 
   // Modals State
   const [auditModalOpen, setAuditModalOpen] = useState(false);
   const [changePasswordModalOpen, setChangePasswordModalOpen] = useState(false);
 
-  // Load all data from storage service
-  const refreshAllData = useCallback(async () => {
+  // Load all data from Firestore storage service
+  const refreshAllData = useCallback(async (overrideUserId?: string) => {
+    setConnectionError('');
     try {
       const isSetup = await storageService.isSystemSetup();
       setIsSystemSetup(isSetup);
 
       if (!isSetup) {
+        setIsLoading(false);
+        return;
+      }
+
+      // Fast path on shared links: if not logged in yet, show login immediately without loading all collections
+      const activeUserId = overrideUserId || safeGetSession();
+      if (!activeUserId) {
         setIsLoading(false);
         return;
       }
@@ -114,31 +155,31 @@ function MainApp() {
       setNotifications(loadedNotifs);
       setSettings(loadedSettings);
 
-      // Check stored session
-      const storedUserId = localStorage.getItem(SESSION_USER_KEY);
-      if (storedUserId) {
-        const found = loadedUsers.find(u => u.id === storedUserId);
-        if (found) {
-          if (found.status === 'suspended') {
-            localStorage.removeItem(SESSION_USER_KEY);
-            setCurrentUser(null);
-          } else {
-            setCurrentUser(found);
-            if (found.role === 'customer') {
-              setActiveTab('portal');
-            }
+      const found = loadedUsers.find(u => u.id === activeUserId);
+      if (found) {
+        if (found.status === 'suspended') {
+          safeRemoveSession();
+          setCurrentUser(null);
+        } else {
+          setCurrentUser(found);
+          if (found.role === 'customer') {
+            setActiveTab('portal');
           }
         }
+      } else {
+        safeRemoveSession();
+        setCurrentUser(null);
       }
     } catch (err) {
       console.error('Error loading data:', err);
-      showToast(ar.common.errorOccurred, 'error');
+      setConnectionError('تعذر الاتصال بقاعدة البيانات حالياً. يرجى التحقق من اتصال الإنترنت ثم المحاولة مرة أخرى.');
     } finally {
       setIsLoading(false);
     }
-  }, [showToast]);
+  }, []);
 
   useEffect(() => {
+    testConnection().catch(() => {});
     refreshAllData();
   }, [refreshAllData]);
 
@@ -170,9 +211,9 @@ function MainApp() {
   ) => {
     const adminUser = await storageService.setupSystem(businessName, adminUsername, passwordHash, salt);
     setCurrentUser(adminUser);
-    localStorage.setItem(SESSION_USER_KEY, adminUser.id);
+    safeSetSession(adminUser.id);
     setIsSystemSetup(true);
-    await refreshAllData();
+    await refreshAllData(adminUser.id);
     showToast(`تمت تهيئة وتشغيل النظام للمنشأة: "${businessName}" بنجاح!`, 'success');
   };
 
@@ -211,7 +252,7 @@ function MainApp() {
     await storageService.saveUser(targetUser);
 
     setCurrentUser(targetUser);
-    localStorage.setItem(SESSION_USER_KEY, targetUser.id);
+    safeSetSession(targetUser.id);
 
     // Audit log
     await storageService.addAuditLog({
@@ -221,7 +262,7 @@ function MainApp() {
       entityType: 'user',
       entityId: targetUser.id,
       details: `تسجيل دخول ناجح للمستخدم (${targetUser.role === 'admin' ? 'مشرف' : 'عميل'})`,
-    });
+    }).catch(() => {});
 
     // If customer logged in, send admin notification
     if (targetUser.role === 'customer') {
@@ -229,19 +270,19 @@ function MainApp() {
         customerId: targetUser.customerId,
         userName: targetUser.name,
         userRole: 'customer',
-      });
+      }).catch(() => {});
       setActiveTab('portal');
     } else {
       setActiveTab('dashboard');
     }
 
-    await refreshAllData();
+    await refreshAllData(targetUser.id);
     showToast(`مرحباً بك، ${targetUser.name}!`, 'success');
     return { success: true };
   };
 
   const handleLogout = () => {
-    localStorage.removeItem(SESSION_USER_KEY);
+    safeRemoveSession();
     setCurrentUser(null);
     setActiveTab('dashboard');
     showToast('تم تسجيل الخروج بنجاح.', 'info');
@@ -427,7 +468,7 @@ function MainApp() {
     return newCust;
   };
 
-  // Customer Credentials Generation
+  // Customer Credentials Generation (atomic save to both /customers and /users)
   const handleSaveCustomerCredentials = async (
     customerId: string,
     username: string,
@@ -439,33 +480,11 @@ function MainApp() {
     const customer = await storageService.getCustomerById(customerId);
     if (!customer) return;
 
-    const latestUsers = await storageService.getUsers();
-    let user = latestUsers.find(u => u.customerId === customerId);
-    if (!user) {
-      user = {
-        id: 'usr_c_' + customerId,
-        username: cleanUsername,
-        passwordHash,
-        salt,
-        role: 'customer',
-        customerId,
-        name: customer.name,
-        createdAt: new Date().toISOString(),
-        mustChangePassword: false,
-        status: customer.status || 'active',
-      };
-    } else {
-      user = {
-        ...user,
-        username: cleanUsername,
-        passwordHash,
-        salt,
-        name: customer.name,
-        status: customer.status || 'active',
-      };
+    const existingOwner = await storageService.getUserByUsername(cleanUsername);
+    if (existingOwner && existingOwner.customerId !== customerId) {
+      showToast('اسم المستخدم هذا مستخدم بالفعل لحساب آخر. اختر اسماً مختلفاً.', 'error');
+      throw new Error('اسم المستخدم مستخدم بالفعل لحساب آخر.');
     }
-
-    await storageService.saveUser(user);
 
     const updatedCustomer: Customer = {
       ...customer,
@@ -476,12 +495,13 @@ function MainApp() {
       ...(plainPassword ? { plainPasswordPreview: plainPassword } : {}),
       updatedAt: new Date().toISOString(),
     };
+
     if (currentUser) {
       await storageService.saveCustomer(updatedCustomer, currentUser.id, currentUser.name);
     }
 
     await refreshAllData();
-    showToast('تم تفعيل وتحديث بيانات حساب العميل بنجاح!', 'success');
+    showToast('تم تفعيل وتحديث بيانات حساب العميل في قاعدة البيانات بنجاح!', 'success');
   };
 
   // Settings
@@ -496,7 +516,7 @@ function MainApp() {
   const handleClearAllData = async () => {
     if (!currentUser) return;
     await storageService.clearAllData(currentUser.id, currentUser.name);
-    localStorage.removeItem(SESSION_USER_KEY);
+    safeRemoveSession();
     setCurrentUser(null);
     setIsSystemSetup(false);
     showToast('تم مسح وتصفير كافة البيانات بنجاح! يمكنك الآن إعادة تهيئة المنشأة.', 'info');
@@ -519,11 +539,36 @@ function MainApp() {
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-[#F4F6FB] flex flex-col items-center justify-center p-4" dir="rtl">
+      <div className="min-h-dvh bg-[#F4F6FB] flex flex-col items-center justify-center p-4" dir="rtl">
         <div className="w-12 h-12 rounded-2xl bg-[#2596C4] animate-pulse flex items-center justify-center text-white font-bold text-sm mb-4 shadow-[0_8px_20px_rgba(37,150,196,0.28)]">
           دفتر
         </div>
         <p className="text-[#5B6B84] font-bold text-sm">{ar.common.loading}</p>
+      </div>
+    );
+  }
+
+  if (connectionError && isSystemSetup === null) {
+    return (
+      <div className="min-h-dvh bg-[#F4F6FB] flex items-center justify-center p-5" dir="rtl">
+        <div className="surface-modal max-w-md w-full rounded-3xl p-7 text-center">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-[#FCEEEF] text-[#C43D4B] flex items-center justify-center mb-4">
+            <WifiOff className="w-7 h-7" />
+          </div>
+          <h1 className="text-lg font-bold text-[#162033]">تعذر الاتصال بالخادم</h1>
+          <p className="text-xs sm:text-sm text-[#5B6B84] mt-2 leading-relaxed">{connectionError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setIsLoading(true);
+              refreshAllData();
+            }}
+            className="mt-6 w-full h-11 rounded-2xl bg-[#2596C4] hover:bg-[#1E7FA7] text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer select-none"
+          >
+            <RefreshCw className="w-4 h-4" />
+            <span>إعادة المحاولة</span>
+          </button>
+        </div>
       </div>
     );
   }

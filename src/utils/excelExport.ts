@@ -387,7 +387,7 @@ export async function exportFullWorkbookExcel(params: {
       i.invoiceNumber || '',
       i.supplierName,
       Number(i.amount) || 0,
-      Number(i.paidAmount || i.amount) || 0,
+      i.paidAmount !== undefined && i.paidAmount !== null ? Number(i.paidAmount) : Number(i.amount) || 0,
       formatDateDMY(i.date),
       i.notes || '',
     ]),

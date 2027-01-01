@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   FileSpreadsheet,
   Download,
@@ -62,6 +62,17 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   const [importError, setImportError] = useState('');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
+  useEffect(() => {
+    setBusinessName(settings.businessName);
+    setBusinessSubtitle(settings.businessSubtitle);
+    setPhone(settings.phone);
+    setAddress(settings.address);
+    setCurrency(settings.currency);
+    setA5PrintHeader(settings.a5PrintHeader);
+    setA5PrintFooter(settings.a5PrintFooter);
+    setExpenseCategories(settings.expenseCategories);
+  }, [settings]);
+
   const handleExportFullExcel = async () => {
     setIsExportingExcel(true);
     try {
@@ -84,18 +95,26 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   };
 
   const handleExportJson = async () => {
-    const data = await onExportAllJson();
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `نسخة_احتياطية_${toISODateString(new Date())}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const data = await onExportAllJson();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `نسخة_احتياطية_${toISODateString(new Date())}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 2500);
+      showToast('تم تحميل النسخة الاحتياطية بنجاح.', 'success');
+    } catch {
+      showToast('تعذر تصدير النسخة الاحتياطية.', 'error');
+    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setImportError('');
     const reader = new FileReader();
@@ -126,6 +145,8 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
       });
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
+    } catch {
+      showToast('تعذر حفظ الإعدادات حالياً.', 'error');
     } finally {
       setIsSaving(false);
     }

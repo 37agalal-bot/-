@@ -70,7 +70,7 @@ export const FirstSetupScreen: React.FC<FirstSetupScreenProps> = ({ onSetupCompl
 
   return (
     <div
-      className="min-h-screen bg-[#F4F6FB] flex items-center justify-center p-4"
+      className="min-h-dvh pt-safe pb-safe bg-[#F4F6FB] flex items-center justify-center p-4"
       dir="rtl"
     >
       <div className="surface-modal max-w-xl w-full p-6 sm:p-10 text-right page-enter">

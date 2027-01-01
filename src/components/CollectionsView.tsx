@@ -140,6 +140,8 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
     try {
       await onSaveCollection(collectionToSave);
       setIsModalOpen(false);
+    } catch (err: any) {
+      setFormError(err?.message || 'حدث خطأ أثناء حفظ سند التحصيل.');
     } finally {
       setIsSaving(false);
     }

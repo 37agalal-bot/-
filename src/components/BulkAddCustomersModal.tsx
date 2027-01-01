@@ -58,6 +58,7 @@ export const BulkAddCustomersModal: React.FC<BulkAddCustomersModalProps> = ({
   const [rows, setRows] = useState<ParsedCustomerRow[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
+  const [importError, setImportError] = useState('');
 
   const [importSummary, setImportSummary] = useState<{
     added: number;
@@ -119,7 +120,9 @@ export const BulkAddCustomersModal: React.FC<BulkAddCustomersModalProps> = ({
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setImportError('');
 
     const reader = new FileReader();
     reader.onload = evt => {
@@ -130,7 +133,10 @@ export const BulkAddCustomersModal: React.FC<BulkAddCustomersModalProps> = ({
         const ws = wb.Sheets[sheetName];
         const rawJson: any[] = XLSX.utils.sheet_to_json(ws, { header: 1 });
 
-        if (rawJson.length <= 1) return;
+        if (rawJson.length <= 1) {
+          setImportError('الملف لا يحتوي على بيانات عملاء بعد صف العناوين.');
+          return;
+        }
 
         const dataRows = rawJson.slice(1);
         const parsed: ParsedCustomerRow[] = [];
@@ -152,6 +158,7 @@ export const BulkAddCustomersModal: React.FC<BulkAddCustomersModalProps> = ({
         setRows(revalidateAllRows(parsed));
       } catch (err) {
         console.error('Failed reading excel:', err);
+        setImportError('تعذر قراءة الملف. تأكد من أنه ملف Excel (.xlsx) أو CSV صالح.');
       }
     };
     reader.readAsBinaryString(file);
@@ -228,78 +235,85 @@ export const BulkAddCustomersModal: React.FC<BulkAddCustomersModalProps> = ({
     const validRows = rows.filter(r => r.status === 'valid' && r.name.trim());
     if (validRows.length === 0) return;
 
+    setImportError('');
     setIsProcessing(true);
     setProgressPct(5);
 
-    const customersToAdd: Customer[] = [];
-    const usersToAdd: User[] = [];
-    const credentialsList: Array<{ name: string; username: string; password: string }> = [];
-    const existingUsernames = new Set(existingUsers.map(u => u.username.toLowerCase()));
+    try {
+      const customersToAdd: Customer[] = [];
+      const usersToAdd: User[] = [];
+      const credentialsList: Array<{ name: string; username: string; password: string }> = [];
+      const existingUsernames = new Set(existingUsers.map(u => u.username.toLowerCase()));
 
-    const total = validRows.length;
-    for (let i = 0; i < total; i++) {
-      const row = validRows[i];
-      const customerId = 'cust_' + Date.now() + '_' + i;
+      const total = validRows.length;
+      for (let i = 0; i < total; i++) {
+        const row = validRows[i];
+        const customerId = 'cust_' + Date.now() + '_' + i;
 
-      const finalUser = row.username.trim() || generateUsername(row.name, Array.from(existingUsernames));
-      existingUsernames.add(finalUser.toLowerCase());
+        const finalUser = (
+          row.username.trim() || generateUsername(row.name, Array.from(existingUsernames))
+        ).toLowerCase();
+        existingUsernames.add(finalUser);
 
-      const finalPass = row.password.trim() || generateStrongPassword(8);
-      const salt = generateSalt();
-      const hash = await hashPassword(finalPass, salt);
+        const finalPass = row.password.trim() || generateStrongPassword(8);
+        const salt = generateSalt();
+        const hash = await hashPassword(finalPass, salt);
 
-      const customer: Customer = {
-        id: customerId,
-        name: row.name.trim(),
-        phone: row.phone.trim(),
-        address: row.address.trim(),
-        initialBalance: row.initialBalance || 0,
-        currentBalance: row.initialBalance || 0,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        hasLoginAccount: true,
-        username: finalUser,
-        passwordHash: hash,
-        salt,
-        status: 'active',
-        plainPasswordPreview: finalPass,
-      };
+        const customer: Customer = {
+          id: customerId,
+          name: row.name.trim(),
+          phone: row.phone.trim(),
+          address: row.address.trim(),
+          initialBalance: row.initialBalance || 0,
+          currentBalance: row.initialBalance || 0,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          hasLoginAccount: true,
+          username: finalUser,
+          passwordHash: hash,
+          salt,
+          status: 'active',
+          plainPasswordPreview: finalPass,
+        };
 
-      const user: User = {
-        id: 'usr_' + customerId,
-        username: finalUser,
-        passwordHash: hash,
-        salt,
-        role: 'customer',
-        customerId,
-        name: customer.name,
-        createdAt: new Date().toISOString(),
-        status: 'active',
-        mustChangePassword: false,
-      };
+        const user: User = {
+          id: 'usr_c_' + customerId,
+          username: finalUser,
+          passwordHash: hash,
+          salt,
+          role: 'customer',
+          customerId,
+          name: customer.name,
+          createdAt: new Date().toISOString(),
+          status: 'active',
+          mustChangePassword: false,
+        };
 
-      customersToAdd.push(customer);
-      usersToAdd.push(user);
-      credentialsList.push({
-        name: customer.name,
-        username: finalUser,
-        password: finalPass,
-      });
+        customersToAdd.push(customer);
+        usersToAdd.push(user);
+        credentialsList.push({
+          name: customer.name,
+          username: finalUser,
+          password: finalPass,
+        });
 
-      if (i % 10 === 0 || i === total - 1) {
-        setProgressPct(Math.round(((i + 1) / total) * 95));
+        if (i % 10 === 0 || i === total - 1) {
+          setProgressPct(Math.round(((i + 1) / total) * 95));
+        }
       }
+
+      const res = await onImportBatch(customersToAdd, usersToAdd);
+      setProgressPct(100);
+      setImportSummary({
+        added: res.added,
+        skipped: res.skipped,
+        credentialsList,
+      });
+    } catch (err: any) {
+      setImportError(err?.message || 'حدث خطأ أثناء حفظ قائمة العملاء في قاعدة البيانات.');
+    } finally {
+      setIsProcessing(false);
     }
-
-    const res = await onImportBatch(customersToAdd, usersToAdd);
-    setProgressPct(100);
-    setIsProcessing(false);
-
-    setImportSummary({
-      added: res.added,
-      skipped: res.skipped,
-      credentialsList,
-    });
   };
 
   const handleExportCredentialsExcel = () => {
@@ -482,6 +496,12 @@ export const BulkAddCustomersModal: React.FC<BulkAddCustomersModalProps> = ({
 
             {/* Method Content */}
             <div className="p-4 sm:p-5 bg-white shrink-0">
+              {importError && (
+                <div className="mb-3 p-3 rounded-2xl bg-[#FCEEEF] text-[#B02E3B] text-xs font-bold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{importError}</span>
+                </div>
+              )}
               {activeMethod === 'excel' && (
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-2xl bg-[#E7F4FA]/70">
                   <div className="space-y-1">

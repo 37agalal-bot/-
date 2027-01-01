@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   LayoutDashboard,
   FileSpreadsheet,
@@ -78,17 +78,29 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const notifRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!notificationsOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (notifRef.current && !notifRef.current.contains(e.target as Node)) {
+        setNotificationsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [notificationsOpen]);
 
   const unreadCount = notifications.filter(n => !n.read).length;
   const isAdmin = currentUser.role === 'admin';
   const currentSection = ADMIN_NAV_ITEMS.find(i => i.id === activeTab);
 
   return (
-    <div className="min-h-screen bg-[#F4F6FB] text-[#162033] flex font-sans" dir="rtl">
+    <div className="min-h-dvh bg-[#F4F6FB] text-[#162033] flex font-sans" dir="rtl">
       {/* Desktop Collapsible Right Sidebar (Admin only) */}
       {isAdmin && (
         <aside
-          className={`no-print hidden lg:flex flex-col sticky top-0 h-screen bg-white shadow-[0_0_24px_rgba(22,32,51,0.04)] z-30 shrink-0 transition-all duration-200 ease-out ${
+          className={`no-print hidden lg:flex flex-col sticky top-0 h-dvh bg-white shadow-[0_0_24px_rgba(22,32,51,0.04)] z-30 shrink-0 transition-all duration-200 ease-out ${
             sidebarCollapsed ? 'w-[80px]' : 'w-[256px]'
           }`}
         >
@@ -168,9 +180,9 @@ export const AppShell: React.FC<AppShellProps> = ({
       )}
 
       {/* Main Column */}
-      <div className="flex-1 min-w-0 flex flex-col min-h-screen">
+      <div className="flex-1 min-w-0 flex flex-col min-h-dvh">
         {/* Clean Minimal Top Bar */}
-        <header className="no-print sticky top-0 z-20 h-[60px] lg:h-[68px] bg-white/90 backdrop-blur-md shadow-[0_1px_10px_rgba(22,32,51,0.035)] px-4 sm:px-6 flex items-center justify-between gap-4">
+        <header className="no-print sticky top-0 z-20 pt-safe min-h-[60px] lg:min-h-[68px] bg-white/95 backdrop-blur-md shadow-[0_1px_10px_rgba(22,32,51,0.035)] px-4 sm:px-6 flex items-center justify-between gap-4">
           {/* Left-in-RTL (Start): Section Title / Mobile Brand */}
           <div className="flex items-center gap-3 min-w-0">
             {!isAdmin && (
@@ -204,7 +216,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <History className="w-4 h-4" />
                 </button>
 
-                <div className="relative">
+                <div className="relative" ref={notifRef}>
                   <button
                     type="button"
                     onClick={() => {
@@ -315,7 +327,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               onClick={() => setMobileMoreOpen(false)}
             >
               <div
-                className="w-full bg-white rounded-t-3xl p-5 pb-24 shadow-[0_-12px_36px_rgba(22,32,51,0.14)] page-enter"
+                className="w-full bg-white rounded-t-3xl p-5 pb-28 pb-safe shadow-[0_-12px_36px_rgba(22,32,51,0.14)] page-enter"
                 onClick={e => e.stopPropagation()}
               >
                 <div className="w-10 h-1 bg-[#DCE3EE] rounded-full mx-auto mb-4" />
@@ -358,7 +370,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             type="button"
             onClick={onQuickAddOperation}
             aria-label="إضافة عملية بيع جديدة"
-            className="no-print mobile-fab lg:hidden fixed bottom-[76px] left-4 z-30 w-14 h-14 rounded-2xl bg-[#2596C4] hover:bg-[#1E7FA7] text-white flex items-center justify-center shadow-[0_10px_24px_rgba(37,150,196,0.38)] active:scale-95 transition-transform cursor-pointer select-none"
+            className="no-print mobile-fab lg:hidden fixed fab-safe-bottom left-4 z-30 w-14 h-14 rounded-2xl bg-[#2596C4] hover:bg-[#1E7FA7] text-white flex items-center justify-center shadow-[0_10px_24px_rgba(37,150,196,0.38)] active:scale-95 transition-transform cursor-pointer select-none"
           >
             <Plus className="w-6 h-6 stroke-[2.5]" />
           </button>

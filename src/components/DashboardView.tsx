@@ -21,7 +21,7 @@ import {
   Customer,
   DailyClosing,
 } from '../types/index.ts';
-import { formatCurrency, formatDateDMY, formatNumber, calculateDailyClosing } from '../utils/calculations.ts';
+import { formatCurrency, formatDateDMY, formatNumber, calculateDailyClosing, toISODateString } from '../utils/calculations.ts';
 import { Button, SummaryCard, EmptyState, PageHeader } from './ui/DesignSystem.tsx';
 
 interface DashboardViewProps {
@@ -65,11 +65,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const past7Days = useMemo(() => {
     const list = [];
-    const base = new Date(selectedDate);
+    const [y, m, dayNum] = selectedDate.split('-').map(Number);
+    const base = new Date(y, (m || 1) - 1, dayNum || 1);
     for (let i = 6; i >= 0; i--) {
       const d = new Date(base);
       d.setDate(base.getDate() - i);
-      const iso = d.toISOString().split('T')[0];
+      const iso = toISODateString(d);
       const metrics = calculateDailyClosing(iso, operations, collections, expenses, invoices);
       list.push({
         date: iso,
