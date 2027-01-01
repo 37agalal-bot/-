@@ -30,6 +30,7 @@ jobs:
           node-version: '22'
 
       - name: Setup GitHub Pages
+        id: pages
         uses: actions/configure-pages@v5
 
       - name: Install dependencies
@@ -47,10 +48,16 @@ jobs:
         run: npx tsx --test src/utils/calculations.test.ts
 
       - name: Build for GitHub Pages
+        env:
+          NODE_ENV: production
         run: |
-          npm run build -- --base="./"
+          RAW_BASE="${{ steps.pages.outputs.base_path }}"
+          BASE_PATH="${RAW_BASE%/}/"
+          echo "Building for GitHub Pages with base: $BASE_PATH"
+          npm run build -- --base="$BASE_PATH"
           touch dist/.nojekyll
           cp dist/index.html dist/404.html
+          test -f dist/index.html
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
