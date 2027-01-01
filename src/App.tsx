@@ -1,0 +1,724 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { AppShell } from './components/AppShell.tsx';
+import { DashboardView } from './components/DashboardView.tsx';
+import { DailyOperationsSheet } from './components/DailyOperationsSheet.tsx';
+import { CollectionsView } from './components/CollectionsView.tsx';
+import { ExpensesView } from './components/ExpensesView.tsx';
+import { DailyClosingView } from './components/DailyClosingView.tsx';
+import { CustomersView } from './components/CustomersView.tsx';
+import { CustomerPortalView } from './components/CustomerPortalView.tsx';
+import { BackupSettingsView } from './components/BackupSettingsView.tsx';
+import { AuditLogModal } from './components/AuditLogModal.tsx';
+import { LoginModal } from './components/LoginModal.tsx';
+import { FirstSetupScreen } from './components/FirstSetupScreen.tsx';
+import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
+import { ToastProvider, useToast } from './components/Toast.tsx';
+import { storageService } from './services/storage.ts';
+import {
+  User,
+  Customer,
+  Operation,
+  Collection,
+  Expense,
+  SupplierInvoice,
+  DailyClosing,
+  AuditLog,
+  LoginNotification,
+  AppSettings,
+  CustomerStatus,
+} from './types/index.ts';
+import { verifyPassword, generateSalt, hashPassword } from './utils/crypto.ts';
+import { toISODateString, calculateDailyClosing } from './utils/calculations.ts';
+import { ar } from './i18n/ar.ts';
+
+const SESSION_USER_KEY = 'app_ledger_active_user_v2';
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <MainApp />
+    </ToastProvider>
+  );
+}
+
+function MainApp() {
+  const { showToast } = useToast();
+
+  // Core Application Data State
+  const [isSystemSetup, setIsSystemSetup] = useState<boolean | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [users, setUsers] = useState<User[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [operations, setOperations] = useState<Operation[]>([]);
+  const [collections, setCollections] = useState<Collection[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [invoices, setInvoices] = useState<SupplierInvoice[]>([]);
+  const [closings, setClosings] = useState<DailyClosing[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [notifications, setNotifications] = useState<LoginNotification[]>([]);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+
+  // View Navigation & Date State
+  const [selectedDate, setSelectedDate] = useState<string>(toISODateString(new Date()));
+  const [activeTab, setActiveTab] = useState<string>('dashboard');
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [quickAddOperationTrigger, setQuickAddOperationTrigger] = useState<boolean>(false);
+
+  // Modals State
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [changePasswordModalOpen, setChangePasswordModalOpen] = useState(false);
+
+  // Load all data from storage service
+  const refreshAllData = useCallback(async () => {
+    try {
+      const isSetup = await storageService.isSystemSetup();
+      setIsSystemSetup(isSetup);
+
+      if (!isSetup) {
+        setIsLoading(false);
+        return;
+      }
+
+      const [
+        loadedUsers,
+        loadedCustomers,
+        loadedOps,
+        loadedCols,
+        loadedExp,
+        loadedInv,
+        loadedClosings,
+        loadedAudit,
+        loadedNotifs,
+        loadedSettings,
+      ] = await Promise.all([
+        storageService.getUsers(),
+        storageService.getCustomers(),
+        storageService.getOperations(),
+        storageService.getCollections(),
+        storageService.getExpenses(),
+        storageService.getInvoices(),
+        storageService.getAllClosings(),
+        storageService.getAuditLogs(),
+        storageService.getNotifications(),
+        storageService.getSettings(),
+      ]);
+
+      setUsers(loadedUsers);
+      setCustomers(loadedCustomers);
+      setOperations(loadedOps);
+      setCollections(loadedCols);
+      setExpenses(loadedExp);
+      setInvoices(loadedInv);
+      setClosings(loadedClosings);
+      setAuditLogs(loadedAudit);
+      setNotifications(loadedNotifs);
+      setSettings(loadedSettings);
+
+      // Check stored session
+      const storedUserId = localStorage.getItem(SESSION_USER_KEY);
+      if (storedUserId) {
+        const found = loadedUsers.find(u => u.id === storedUserId);
+        if (found) {
+          if (found.status === 'suspended') {
+            localStorage.removeItem(SESSION_USER_KEY);
+            setCurrentUser(null);
+          } else {
+            setCurrentUser(found);
+            if (found.role === 'customer') {
+              setActiveTab('portal');
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Error loading data:', err);
+      showToast(ar.common.errorOccurred, 'error');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    refreshAllData();
+  }, [refreshAllData]);
+
+  // Request browser Notification permission on mount if supported
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
+  }, []);
+
+  // Is day locked?
+  const isDayClosed = useMemo(() => {
+    const found = closings.find(c => c.date === selectedDate);
+    return found ? found.isClosed : false;
+  }, [closings, selectedDate]);
+
+  // Daily Closing for selected date
+  const selectedDateClosing = useMemo(() => {
+    const found = closings.find(c => c.date === selectedDate);
+    return calculateDailyClosing(selectedDate, operations, collections, expenses, invoices, found);
+  }, [selectedDate, operations, collections, expenses, invoices, closings]);
+
+  // One-time Setup Complete Handler
+  const handleFirstSetupComplete = async (
+    businessName: string,
+    adminUsername: string,
+    passwordHash: string,
+    salt: string
+  ) => {
+    const adminUser = await storageService.setupSystem(businessName, adminUsername, passwordHash, salt);
+    setCurrentUser(adminUser);
+    localStorage.setItem(SESSION_USER_KEY, adminUser.id);
+    setIsSystemSetup(true);
+    await refreshAllData();
+    showToast(`تمت تهيئة وتشغيل النظام للمنشأة: "${businessName}" بنجاح!`, 'success');
+  };
+
+  // User Authentication Handler
+  const handleLogin = async (username: string, pass: string): Promise<{ success: boolean; error?: string }> => {
+    const targetUser = await storageService.getUserByUsername(username);
+    if (!targetUser) {
+      return { success: false, error: ar.auth.invalidCredentials };
+    }
+
+    if (targetUser.status === 'suspended') {
+      return { success: false, error: 'هذا الحساب موقوف، يرجى مراجعة إدارة المنشأة.' };
+    }
+
+    const isValid = await verifyPassword(pass, targetUser.salt, targetUser.passwordHash);
+    if (!isValid) {
+      return { success: false, error: ar.auth.invalidCredentials };
+    }
+
+    // Update user login timestamp
+    targetUser.lastLoginAt = new Date().toISOString();
+    await storageService.saveUser(targetUser);
+
+    setCurrentUser(targetUser);
+    localStorage.setItem(SESSION_USER_KEY, targetUser.id);
+
+    // Audit log
+    await storageService.addAuditLog({
+      userId: targetUser.id,
+      userName: targetUser.name,
+      action: 'login',
+      entityType: 'user',
+      entityId: targetUser.id,
+      details: `تسجيل دخول ناجح للمستخدم (${targetUser.role === 'admin' ? 'مشرف' : 'عميل'})`,
+    });
+
+    // If customer logged in, send admin notification
+    if (targetUser.role === 'customer') {
+      await storageService.addNotification({
+        customerId: targetUser.customerId,
+        userName: targetUser.name,
+        userRole: 'customer',
+      });
+      setActiveTab('portal');
+    } else {
+      setActiveTab('dashboard');
+    }
+
+    await refreshAllData();
+    showToast(`مرحباً بك، ${targetUser.name}!`, 'success');
+    return { success: true };
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem(SESSION_USER_KEY);
+    setCurrentUser(null);
+    setActiveTab('dashboard');
+    showToast('تم تسجيل الخروج بنجاح.', 'info');
+  };
+
+  const handleQuickAddOperation = useCallback(() => {
+    setActiveTab('operations');
+    setQuickAddOperationTrigger(true);
+  }, []);
+
+  // Password Change Handler
+  const handlePasswordChange = async (newPass: string) => {
+    if (!currentUser) return;
+    const salt = generateSalt();
+    const hash = await hashPassword(newPass, salt);
+
+    const updatedUser: User = {
+      ...currentUser,
+      passwordHash: hash,
+      salt,
+      mustChangePassword: false,
+    };
+
+    await storageService.saveUser(updatedUser);
+    setCurrentUser(updatedUser);
+
+    await storageService.addAuditLog({
+      userId: updatedUser.id,
+      userName: updatedUser.name,
+      action: 'password_change',
+      entityType: 'user',
+      entityId: updatedUser.id,
+      details: 'تغيير وتحديث كلمة المرور لحساب المستخدم',
+    });
+
+    setChangePasswordModalOpen(false);
+    showToast('تم تحديث كلمة المرور بنجاح!', 'success');
+  };
+
+  // Save Operations
+  const handleSaveOperation = async (op: Operation) => {
+    if (!currentUser) return;
+    await storageService.saveOperation(op, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.savedSuccessfully, 'success');
+  };
+
+  const handleDeleteOperation = async (id: string) => {
+    if (!currentUser) return;
+    await storageService.deleteOperation(id, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.deletedSuccessfully, 'info');
+  };
+
+  // Save Collections
+  const handleSaveCollection = async (col: Collection) => {
+    if (!currentUser) return;
+    await storageService.saveCollection(col, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.savedSuccessfully, 'success');
+  };
+
+  const handleDeleteCollection = async (id: string) => {
+    if (!currentUser) return;
+    await storageService.deleteCollection(id, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.deletedSuccessfully, 'info');
+  };
+
+  // Save Expenses
+  const handleSaveExpense = async (exp: Expense) => {
+    if (!currentUser) return;
+    await storageService.saveExpense(exp, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.savedSuccessfully, 'success');
+  };
+
+  const handleDeleteExpense = async (id: string) => {
+    if (!currentUser) return;
+    await storageService.deleteExpense(id, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.deletedSuccessfully, 'info');
+  };
+
+  // Save Supplier Invoices
+  const handleSaveInvoice = async (inv: SupplierInvoice) => {
+    if (!currentUser) return;
+    await storageService.saveInvoice(inv, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.savedSuccessfully, 'success');
+  };
+
+  const handleDeleteInvoice = async (id: string) => {
+    if (!currentUser) return;
+    await storageService.deleteInvoice(id, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.deletedSuccessfully, 'info');
+  };
+
+  // Toggle Day Closing
+  const handleToggleDayClosing = async (date: string, lock: boolean, notes?: string) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+
+    const currentMetrics = calculateDailyClosing(date, operations, collections, expenses, invoices);
+    const updatedClosing: DailyClosing = {
+      ...currentMetrics,
+      isClosed: lock,
+      closedAt: lock ? new Date().toISOString() : undefined,
+      closedByUserId: lock ? currentUser.id : undefined,
+      closedByUserName: lock ? currentUser.name : undefined,
+      notes: notes || '',
+    };
+
+    await storageService.saveDailyClosing(updatedClosing, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(lock ? 'تم إقفال اليومية بنجاح!' : 'تم إعادة فتح اليومية للتعديل.', 'success');
+  };
+
+  // Customers Management
+  const handleSaveCustomer = async (cust: Customer) => {
+    if (!currentUser) return;
+    await storageService.saveCustomer(cust, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.savedSuccessfully, 'success');
+  };
+
+  const handleDeleteCustomer = async (id: string) => {
+    if (!currentUser) return;
+    await storageService.deleteCustomer(id, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(ar.common.deletedSuccessfully, 'info');
+  };
+
+  const handleToggleCustomerStatus = async (customerId: string, status: CustomerStatus) => {
+    if (!currentUser) return;
+    await storageService.toggleCustomerStatus(customerId, status, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(status === 'active' ? 'تم تنشيط حساب العميل بنجاح' : 'تم إيقاف حساب العميل بنجاح', 'info');
+  };
+
+  const handleResetCustomerPassword = async (
+    customerId: string,
+    passwordHash: string,
+    salt: string,
+    plainPreview: string
+  ) => {
+    if (!currentUser) return;
+    await storageService.resetCustomerPassword(
+      customerId,
+      passwordHash,
+      salt,
+      plainPreview,
+      currentUser.id,
+      currentUser.name
+    );
+    await refreshAllData();
+    showToast('تمت إعادة تعيين كلمة مرور العميل بنجاح', 'success');
+  };
+
+  const handleBatchImportCustomers = async (newCustomers: Customer[], newUsers: User[]) => {
+    if (!currentUser) return { added: 0, skipped: 0 };
+    const res = await storageService.saveCustomersBatch(newCustomers, newUsers, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast(`تم استيراد ${res.added} عميل بنجاح${res.skipped > 0 ? ` (تم تخطي ${res.skipped} مكرر)` : ''}`, 'success');
+    return res;
+  };
+
+  const handleQuickAddCustomer = async (name: string, phone?: string): Promise<Customer> => {
+    const newCust: Customer = {
+      id: 'cust_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+      name,
+      phone: phone || '',
+      initialBalance: 0,
+      currentBalance: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      status: 'active',
+    };
+    if (currentUser) {
+      await storageService.saveCustomer(newCust, currentUser.id, currentUser.name);
+    }
+    await refreshAllData();
+    return newCust;
+  };
+
+  // Customer Credentials Generation
+  const handleSaveCustomerCredentials = async (
+    customerId: string,
+    username: string,
+    passwordHash: string,
+    salt: string,
+    plainPassword?: string
+  ) => {
+    const customer = customers.find(c => c.id === customerId);
+    if (!customer) return;
+
+    let user = users.find(u => u.customerId === customerId);
+    if (!user) {
+      user = {
+        id: 'usr_c_' + Date.now(),
+        username,
+        passwordHash,
+        salt,
+        role: 'customer',
+        customerId,
+        name: customer.name,
+        createdAt: new Date().toISOString(),
+        mustChangePassword: false,
+        status: customer.status || 'active',
+      };
+    } else {
+      user.username = username;
+      user.passwordHash = passwordHash;
+      user.salt = salt;
+      user.status = customer.status || 'active';
+    }
+
+    await storageService.saveUser(user);
+    customer.hasLoginAccount = true;
+    customer.username = username;
+    customer.passwordHash = passwordHash;
+    customer.salt = salt;
+    if (plainPassword) {
+      customer.plainPasswordPreview = plainPassword;
+    }
+    if (currentUser) {
+      await storageService.saveCustomer(customer, currentUser.id, currentUser.name);
+    }
+
+    await refreshAllData();
+    showToast('تم تفعيل وتحديث بيانات حساب العميل بنجاح!', 'success');
+  };
+
+  // Settings
+  const handleSaveSettings = async (newSettings: AppSettings) => {
+    if (!currentUser) return;
+    await storageService.saveSettings(newSettings, currentUser.id, currentUser.name);
+    setSettings(newSettings);
+    showToast('تم حفظ إعدادات المنشأة وترويسة المطبوعات!', 'success');
+  };
+
+  // Clean wipe & re-setup
+  const handleClearAllData = async () => {
+    if (!currentUser) return;
+    await storageService.clearAllData(currentUser.id, currentUser.name);
+    localStorage.removeItem(SESSION_USER_KEY);
+    setCurrentUser(null);
+    setIsSystemSetup(false);
+    showToast('تم مسح وتصفير كافة البيانات بنجاح! يمكنك الآن إعادة تهيئة المنشأة.', 'info');
+  };
+
+  // Import JSON
+  const handleImportJson = async (data: any) => {
+    if (!currentUser) return;
+    await storageService.importAllData(data, currentUser.id, currentUser.name);
+    await refreshAllData();
+    showToast('تمت استعادة كافة البيانات من ملف النسخة الاحتياطية بنجاح!', 'success');
+  };
+
+  // Notifications mark read
+  const handleMarkNotificationsRead = async () => {
+    await storageService.markAllNotificationsAsRead();
+    const updated = await storageService.getNotifications();
+    setNotifications(updated);
+  };
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-[#F4F6FB] flex flex-col items-center justify-center p-4" dir="rtl">
+        <div className="w-12 h-12 rounded-2xl bg-[#2596C4] animate-pulse flex items-center justify-center text-white font-bold text-sm mb-4 shadow-[0_8px_20px_rgba(37,150,196,0.28)]">
+          دفتر
+        </div>
+        <p className="text-[#5B6B84] font-bold text-sm">{ar.common.loading}</p>
+      </div>
+    );
+  }
+
+  // 1. First Setup Screen (Shown ONLY when no admin exists / first run)
+  if (!isSystemSetup) {
+    return <FirstSetupScreen onSetupComplete={handleFirstSetupComplete} />;
+  }
+
+  // 2. If user is not logged in, show Login Modal
+  if (!currentUser) {
+    return <LoginModal onLoginSuccess={handleLogin} />;
+  }
+
+  // Fallback if settings not yet loaded
+  const currentSettings: AppSettings = settings || {
+    businessName: 'المؤسسة التجارية',
+    businessSubtitle: 'منظومة إدارة المبيعات والحسابات اليومية',
+    phone: '',
+    address: '',
+    currency: 'ج.م',
+    a5PrintHeader: 'كشف حساب معاملات معتمد - صادر من النظام المحاسبي',
+    a5PrintFooter: 'ملاحظة: يعتبر هذا الكشف نهائياً ومعتمداً ما لم يرد اعتراض كتابي خلال 7 أيام من تاريخه. شاكرين حسن تعاونكم.',
+    expenseCategories: ['نقل ومشال', 'إكراميات وضيافة', 'كهرباء ومياه وغاز', 'إيجار مقر ومخزن', 'صيانة ووقود سيارات'],
+  };
+
+  // Logged-in Customer View: Strictly read-only portal for their own account
+  const customerRecord = currentUser.role === 'customer'
+    ? customers.find(c => c.id === currentUser.customerId)
+    : null;
+
+  return (
+    <AppShell
+      currentUser={currentUser}
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+      businessName={currentSettings.businessName}
+      onLogout={handleLogout}
+      onChangePasswordClick={() => setChangePasswordModalOpen(true)}
+      onAuditLogClick={() => setAuditModalOpen(true)}
+      notifications={notifications}
+      onMarkNotificationsRead={handleMarkNotificationsRead}
+      todayCashDrawer={selectedDateClosing.cashInDrawer}
+      currency={currentSettings.currency}
+      selectedDate={selectedDate}
+      onQuickAddOperation={handleQuickAddOperation}
+    >
+      {currentUser.role === 'customer' ? (
+        customerRecord ? (
+          <CustomerPortalView
+            currentUser={currentUser}
+            customer={customerRecord}
+            operations={operations}
+            collections={collections}
+            settings={currentSettings}
+            currency={currentSettings.currency}
+          />
+        ) : (
+          <div className="surface-card p-8 text-center text-[#5B6B84] text-sm font-semibold">
+            لم يتم العثور على سجل العميل المرتبط بهذا الحساب أو تم حذفه.
+          </div>
+        )
+      ) : (
+        <>
+          {activeTab === 'dashboard' && (
+            <DashboardView
+              selectedDate={selectedDate}
+              setSelectedDate={setSelectedDate}
+              operations={operations}
+              collections={collections}
+              expenses={expenses}
+              invoices={invoices}
+              customers={customers}
+              closing={selectedDateClosing}
+              currency={currentSettings.currency}
+              businessName={currentSettings.businessName}
+              onNavigate={setActiveTab}
+              onQuickAddOperation={handleQuickAddOperation}
+            />
+          )}
+
+          {activeTab === 'operations' && (
+            <DailyOperationsSheet
+              operations={operations.filter(o => o.date === selectedDate)}
+              allOperations={operations}
+              collections={collections}
+              customers={customers}
+              currentUser={currentUser}
+              selectedDate={selectedDate}
+              setSelectedDate={setSelectedDate}
+              isDayClosed={isDayClosed}
+              currency={currentSettings.currency}
+              settings={currentSettings}
+              autoOpenAdd={quickAddOperationTrigger}
+              onAutoOpenHandled={() => setQuickAddOperationTrigger(false)}
+              onSaveOperation={handleSaveOperation}
+              onDeleteOperation={handleDeleteOperation}
+              onAddNewCustomerQuick={handleQuickAddCustomer}
+            />
+          )}
+
+          {activeTab === 'collections' && (
+            <CollectionsView
+              collections={collections}
+              customers={customers}
+              currentUser={currentUser}
+              selectedDate={selectedDate}
+              setSelectedDate={setSelectedDate}
+              currency={currentSettings.currency}
+              businessName={currentSettings.businessName}
+              onSaveCollection={handleSaveCollection}
+              onDeleteCollection={handleDeleteCollection}
+            />
+          )}
+
+          {activeTab === 'expenses' && (
+            <ExpensesView
+              mode="expenses"
+              expenses={expenses}
+              invoices={invoices}
+              currentUser={currentUser}
+              selectedDate={selectedDate}
+              setSelectedDate={setSelectedDate}
+              currency={currentSettings.currency}
+              expenseCategories={currentSettings.expenseCategories}
+              onSaveExpense={handleSaveExpense}
+              onDeleteExpense={handleDeleteExpense}
+              onSaveInvoice={handleSaveInvoice}
+              onDeleteInvoice={handleDeleteInvoice}
+            />
+          )}
+
+          {activeTab === 'invoices' && (
+            <ExpensesView
+              mode="invoices"
+              expenses={expenses}
+              invoices={invoices}
+              currentUser={currentUser}
+              selectedDate={selectedDate}
+              setSelectedDate={setSelectedDate}
+              currency={currentSettings.currency}
+              expenseCategories={currentSettings.expenseCategories}
+              onSaveExpense={handleSaveExpense}
+              onDeleteExpense={handleDeleteExpense}
+              onSaveInvoice={handleSaveInvoice}
+              onDeleteInvoice={handleDeleteInvoice}
+            />
+          )}
+
+          {(activeTab === 'reports' || activeTab === 'closing') && (
+            <DailyClosingView
+              selectedDate={selectedDate}
+              setSelectedDate={setSelectedDate}
+              operations={operations}
+              collections={collections}
+              expenses={expenses}
+              invoices={invoices}
+              closing={selectedDateClosing}
+              currentUser={currentUser}
+              currency={currentSettings.currency}
+              businessName={currentSettings.businessName}
+              onToggleDayClosing={handleToggleDayClosing}
+            />
+          )}
+
+          {activeTab === 'customers' && (
+            <CustomersView
+              customers={customers}
+              operations={operations}
+              collections={collections}
+              users={users}
+              currentUser={currentUser}
+              settings={currentSettings}
+              currency={currentSettings.currency}
+              onSaveCustomer={handleSaveCustomer}
+              onDeleteCustomer={handleDeleteCustomer}
+              onSaveCustomerCredentials={handleSaveCustomerCredentials}
+              onToggleStatus={handleToggleCustomerStatus}
+              onResetPassword={handleResetCustomerPassword}
+              onImportBatch={handleBatchImportCustomers}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <BackupSettingsView
+              settings={currentSettings}
+              currentUser={currentUser}
+              operations={operations}
+              customers={customers}
+              collections={collections}
+              expenses={expenses}
+              invoices={invoices}
+              closings={closings}
+              onSaveSettings={handleSaveSettings}
+              onExportAllJson={() => storageService.exportAllData()}
+              onImportAllJson={handleImportJson}
+              onResetDemo={handleClearAllData}
+            />
+          )}
+        </>
+      )}
+
+      {/* Mandatory Password Change Modal */}
+      {(currentUser.mustChangePassword || changePasswordModalOpen) && (
+        <ChangePasswordModal
+          mustChange={currentUser.mustChangePassword ?? false}
+          onPasswordChange={handlePasswordChange}
+          onClose={() => setChangePasswordModalOpen(false)}
+        />
+      )}
+
+      {/* Audit Log Modal */}
+      {auditModalOpen && (
+        <AuditLogModal
+          logs={auditLogs}
+          onClose={() => setAuditModalOpen(false)}
+        />
+      )}
+    </AppShell>
+  );
+}

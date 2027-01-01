@@ -1,0 +1,6 @@
+{
+  "name": "دفتر المبيعات والحسابات اليومية",
+  "description": "منظومة متكاملة ومحكمة لإدارة أعمال المبيع اليومية، وحسابات العملاء، والتحصيلات، والمصاريف، وإقفال اليومية، وطباعة كشوف الحسابات A5 بتصميم راقٍ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

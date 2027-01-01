@@ -1,0 +1,235 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Sans Arabic", "IBM Plex Sans", monospace;
+
+  /* Calm Accounting Palette */
+  --color-canvas: #F4F6FB;
+  --color-surface: #FFFFFF;
+  --color-surface-soft: #EEF2F8;
+  --color-surface-hover: #E6ECF5;
+
+  --color-ink: #162033;
+  --color-ink-secondary: #4B5870;
+  --color-ink-muted: #6E7E96;
+
+  --color-brand-blue: #2596C4;
+  --color-brand-blue-hover: #1E7FA7;
+  --color-brand-blue-soft: #E7F4FA;
+  --color-brand-blue-ink: #0D5473;
+
+  --color-brand-purple: #7C4BA0;
+  --color-brand-purple-hover: #673C87;
+  --color-brand-purple-soft: #F2EBF7;
+  --color-brand-purple-ink: #4A2766;
+
+  --color-tone-green: #16834D;
+  --color-tone-green-hover: #116B3E;
+  --color-tone-green-soft: #E8F6EE;
+  --color-tone-green-ink: #115332;
+
+  --color-tone-red: #C43D4B;
+  --color-tone-red-hover: #A8303D;
+  --color-tone-red-soft: #FCEEAF;
+  --color-tone-danger-soft: #FCEEEF;
+  --color-tone-danger-ink: #89212C;
+
+  --color-tone-amber-soft: #FDF5E6;
+  --color-tone-amber-ink: #8A5A10;
+
+  /* Subtle elevation shadows (borderless separation) */
+  --shadow-card: 0 2px 12px rgba(22, 32, 51, 0.045), 0 1px 2px rgba(22, 32, 51, 0.025);
+  --shadow-float: 0 10px 30px rgba(22, 32, 51, 0.09), 0 2px 8px rgba(22, 32, 51, 0.04);
+  --shadow-fab: 0 10px 24px rgba(37, 150, 196, 0.34), 0 3px 8px rgba(37, 150, 196, 0.22);
+}
+
+@layer base {
+  html, body {
+    font-family: "IBM Plex Sans Arabic", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: #F4F6FB;
+    color: #162033;
+    -webkit-tap-highlight-color: transparent;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Enforce IBM Plex Sans Arabic everywhere including form elements & exports */
+  button, input, select, textarea, table, th, td {
+    font-family: inherit;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Soft borderless focus state for keyboard users only */
+  button:focus,
+  a:focus,
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  [tabindex]:focus-visible {
+    outline: none;
+    background-color: #DFECF6;
+    box-shadow: 0 0 0 0 transparent;
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+    background-color: #E3EFF8;
+  }
+
+  /* Prevent accidental text selection on interactive buttons and card shells */
+  button,
+  [role="button"],
+  .no-select {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+/* Tabular numerals helper for crisp accounting alignment */
+.num-tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Borderless soft surface utilities */
+.surface-card {
+  background-color: #FFFFFF;
+  box-shadow: 0 2px 12px rgba(22, 32, 51, 0.045), 0 1px 2px rgba(22, 32, 51, 0.025);
+}
+
+.surface-modal {
+  background-color: #FFFFFF;
+  box-shadow: 0 20px 56px rgba(22, 32, 51, 0.16), 0 4px 12px rgba(22, 32, 51, 0.06);
+}
+
+.surface-soft {
+  background-color: #EEF2F8;
+}
+
+.surface-input {
+  background-color: #EEF2F8;
+  color: #162033;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.surface-input:hover {
+  background-color: #E7EDF6;
+}
+
+.surface-input:focus,
+.surface-input:focus-visible {
+  background-color: #E2EEF7;
+  outline: none;
+}
+
+/* Smooth fast page transition */
+@keyframes pageFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.page-enter {
+  animation: pageFadeUp 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter {
+    animation: none;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Minimal calm scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(110, 126, 150, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(110, 126, 150, 0.45);
+}
+
+/* Safe area padding helper for mobile bottom bar */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Dedicated A5 Print Styles */
+@media print {
+  @page {
+    size: A5 portrait;
+    margin: 8mm 6mm;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    color: #162033 !important;
+    font-family: "IBM Plex Sans Arabic", "IBM Plex Sans", sans-serif !important;
+    font-size: 9.5pt;
+    direction: rtl;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print,
+  header,
+  aside,
+  nav,
+  .mobile-bottom-nav,
+  .mobile-fab {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .printable-a5 {
+    display: block !important;
+    width: 100% !important;
+    max-width: 148mm !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+  }
+
+  table {
+    width: 100% !important;
+    page-break-inside: auto;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
