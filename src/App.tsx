@@ -177,10 +177,24 @@ function MainApp() {
   };
 
   // User Authentication Handler
-  const handleLogin = async (username: string, pass: string): Promise<{ success: boolean; error?: string }> => {
+  const handleLogin = async (
+    username: string,
+    pass: string,
+    expectedRole?: 'customer' | 'admin'
+  ): Promise<{ success: boolean; error?: string }> => {
     const targetUser = await storageService.getUserByUsername(username);
     if (!targetUser) {
       return { success: false, error: ar.auth.invalidCredentials };
+    }
+
+    if (expectedRole && targetUser.role !== expectedRole) {
+      return {
+        success: false,
+        error:
+          expectedRole === 'customer'
+            ? 'بيانات الدخول غير صحيحة أو ليست لحساب عميل.'
+            : 'بيانات الدخول غير صحيحة أو لا تملك صلاحية مدير الموقع.',
+      };
     }
 
     if (targetUser.status === 'suspended') {
