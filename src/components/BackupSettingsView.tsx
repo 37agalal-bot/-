@@ -11,6 +11,8 @@ import {
   Database,
   Plus,
   X,
+  Mail,
+  ShieldCheck,
 } from 'lucide-react';
 import { AppSettings, User, Operation, Customer, Collection, Expense, SupplierInvoice, DailyClosing } from '../types/index.ts';
 import { toISODateString } from '../utils/calculations.ts';
@@ -32,10 +34,13 @@ interface BackupSettingsViewProps {
   onExportAllJson: () => Promise<any>;
   onImportAllJson: (data: any) => Promise<void>;
   onResetDemo: () => Promise<void>;
+  onUpdateRecoveryEmail?: (email: string) => Promise<void>;
+  onLinkGoogleAccount?: () => Promise<void>;
 }
 
 export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   settings,
+  currentUser,
   operations,
   customers,
   collections,
@@ -45,6 +50,8 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   onExportAllJson,
   onImportAllJson,
   onResetDemo,
+  onUpdateRecoveryEmail,
+  onLinkGoogleAccount,
 }) => {
   const { showToast } = useToast();
   const [businessName, setBusinessName] = useState(settings.businessName);
@@ -61,6 +68,9 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [importError, setImportError] = useState('');
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [recoveryEmail, setRecoveryEmail] = useState(currentUser?.recoveryEmail || '');
+  const [isSavingRecovery, setIsSavingRecovery] = useState(false);
+  const [isLinkingGoogle, setIsLinkingGoogle] = useState(false);
 
   useEffect(() => {
     setBusinessName(settings.businessName);
@@ -72,6 +82,10 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
     setA5PrintFooter(settings.a5PrintFooter);
     setExpenseCategories(settings.expenseCategories);
   }, [settings]);
+
+  useEffect(() => {
+    setRecoveryEmail(currentUser?.recoveryEmail || '');
+  }, [currentUser?.recoveryEmail]);
 
   const handleExportFullExcel = async () => {
     setIsExportingExcel(true);
@@ -219,6 +233,72 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
           {importError && <p className="text-xs text-[#89212C] font-semibold">{importError}</p>}
         </div>
       </div>
+
+      {/* Google Password Recovery Card */}
+      {currentUser?.role === 'admin' && (onUpdateRecoveryEmail || onLinkGoogleAccount) && (
+        <div className="surface-card rounded-2xl p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-[#F2EBF7] text-[#7C4BA0] flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-[#162033]">
+                  استعادة كلمة مرور المدير عبر Google
+                </h3>
+                <p className="text-xs text-[#6E7E96] mt-0.5">
+                  عند نسيان كلمة المرور، يمكنك استعادتها فوراً باستخدام حساب Google المرتبط هنا.
+                </p>
+              </div>
+            </div>
+            {onLinkGoogleAccount && (
+              <Button
+                variant="purple"
+                size="sm"
+                icon={Mail}
+                loading={isLinkingGoogle}
+                onClick={async () => {
+                  setIsLinkingGoogle(true);
+                  try {
+                    await onLinkGoogleAccount();
+                  } finally {
+                    setIsLinkingGoogle(false);
+                  }
+                }}
+              >
+                ربط بحساب Google الآن
+              </Button>
+            )}
+          </div>
+
+          {onUpdateRecoveryEmail && (
+            <form
+              onSubmit={async e => {
+                e.preventDefault();
+                setIsSavingRecovery(true);
+                try {
+                  await onUpdateRecoveryEmail(recoveryEmail.trim());
+                } finally {
+                  setIsSavingRecovery(false);
+                }
+              }}
+              className="flex flex-col sm:flex-row gap-2"
+            >
+              <input
+                type="email"
+                value={recoveryEmail}
+                onChange={e => setRecoveryEmail(e.target.value)}
+                placeholder="example@gmail.com"
+                dir="ltr"
+                className="surface-input flex-1 h-10 px-3 rounded-xl text-sm text-left font-semibold"
+              />
+              <Button type="submit" variant="secondary" size="md" icon={Save} loading={isSavingRecovery}>
+                حفظ بريد الاستعادة
+              </Button>
+            </form>
+          )}
+        </div>
+      )}
 
       {/* Business Settings Form */}
       <div className="surface-card rounded-2xl p-6 space-y-5">

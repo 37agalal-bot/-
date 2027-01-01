@@ -18,6 +18,7 @@ export interface User {
   lastLoginAt?: string;
   mustChangePassword?: boolean;
   status?: CustomerStatus;
+  recoveryEmail?: string; // Verified Google email used to recover admin password
 }
 
 export interface Customer {

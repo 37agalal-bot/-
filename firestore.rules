@@ -52,7 +52,7 @@ service cloud.firestore {
 
     function isValidUser(data) {
       return data.keys().hasAll(['id', 'username', 'passwordHash', 'salt', 'role', 'name', 'createdAt'])
-        && data.keys().hasOnly(['id', 'username', 'passwordHash', 'salt', 'role', 'customerId', 'name', 'createdAt', 'lastLoginAt', 'mustChangePassword', 'status'])
+        && data.keys().hasOnly(['id', 'username', 'passwordHash', 'salt', 'role', 'customerId', 'name', 'createdAt', 'lastLoginAt', 'mustChangePassword', 'status', 'recoveryEmail'])
         && isValidId(data.id)
         && isStr(data.username, 80) && data.username.size() >= 1
         && isStr(data.passwordHash, 128) && data.passwordHash.size() >= 16
@@ -63,7 +63,8 @@ service cloud.firestore {
         && isStr(data.createdAt, 64)
         && isOptStr(data, 'lastLoginAt', 64)
         && isOptBool(data, 'mustChangePassword')
-        && (!('status' in data) || data.status in ['active', 'suspended']);
+        && (!('status' in data) || data.status in ['active', 'suspended'])
+        && isOptStr(data, 'recoveryEmail', 160);
     }
 
     function isValidCustomer(data) {

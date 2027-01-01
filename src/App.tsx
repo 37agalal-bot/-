@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useMemo, useCallback, Suspense, lazy } from 'react';
 import { AppShell } from './components/AppShell.tsx';
-import { LoginModal } from './components/LoginModal.tsx';
+import { LoginModal, GoogleRecoveryResult } from './components/LoginModal.tsx';
 import { FirstSetupScreen } from './components/FirstSetupScreen.tsx';
 import { ToastProvider, useToast } from './components/Toast.tsx';
 import { storageService } from './services/storage.ts';
-import { testConnection } from './firebase.ts';
+import { testConnection, signInWithGoogleForRecovery, signOutGoogle } from './firebase.ts';
 import { RefreshCw, WifiOff } from 'lucide-react';
 
 const DashboardView = lazy(() =>
@@ -279,6 +279,113 @@ function MainApp() {
     setIsSystemSetup(true);
     await refreshAllData(adminUser.id);
     showToast(`تمت تهيئة وتشغيل النظام للمنشأة: "${businessName}" بنجاح!`, 'success');
+  };
+
+  // Google Sign-In Error Translator
+  const formatGoogleAuthError = (err: any): string => {
+    const code = String(err?.code || '');
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return 'تم إغلاق نافذة تسجيل الدخول عبر Google قبل إتمام التحقق.';
+    }
+    if (code === 'auth/popup-blocked') {
+      return 'حظر المتصفح النافذة المنبثقة. يرجى السماح بالنوافذ المنبثقة لهذا الموقع ثم المحاولة مجدداً.';
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return 'هذا النطاق غير مضاف في قائمة النطاقات المسموح بها (Authorized domains) داخل إعدادات Firebase Authentication.';
+    }
+    return 'تعذر التحقق عبر Google حالياً. تأكد من الاتصال بالإنترنت وحاول مرة أخرى.';
+  };
+
+  // Admin Password Recovery via Google
+  const handleRecoverAdminWithGoogle = async (): Promise<GoogleRecoveryResult> => {
+    try {
+      const admin = await storageService.getPrimaryAdmin();
+      if (!admin) {
+        return { success: false, error: 'لا يوجد حساب مدير موقع مسجل حالياً في قاعدة البيانات.' };
+      }
+      if (!admin.recoveryEmail) {
+        return {
+          success: false,
+          error: 'لم يتم ربط بريد Google بحساب المدير بعد. يمكنك ربطه من صفحة الإعدادات بعد الدخول.',
+        };
+      }
+
+      const identity = await signInWithGoogleForRecovery();
+      if (!identity.email || !identity.emailVerified) {
+        await signOutGoogle();
+        return { success: false, error: 'تعذر تأكيد البريد الإلكتروني لحساب Google.' };
+      }
+
+      if (identity.email !== admin.recoveryEmail.trim().toLowerCase()) {
+        await signOutGoogle();
+        return {
+          success: false,
+          error: 'حساب Google المختار غير مرتبط بحساب مدير الموقع. يرجى اختيار الحساب الصحيح.',
+        };
+      }
+
+      return {
+        success: true,
+        adminId: admin.id,
+        adminUsername: admin.username,
+        verifiedEmail: identity.email,
+      };
+    } catch (err: any) {
+      return { success: false, error: formatGoogleAuthError(err) };
+    }
+  };
+
+  const handleResetAdminPasswordAfterGoogle = async (
+    adminId: string,
+    newPassword: string,
+    verifiedEmail: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const salt = generateSalt();
+      const hash = await hashPassword(newPassword, salt);
+      await storageService.resetAdminPasswordByGoogle(adminId, hash, salt, verifiedEmail);
+      await signOutGoogle();
+      showToast('تمت إعادة تعيين كلمة مرور المدير بنجاح عبر Google!', 'success');
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'تعذر حفظ كلمة المرور الجديدة.' };
+    }
+  };
+
+  const handleUpdateAdminRecoveryEmail = async (email: string) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const clean = email.trim().toLowerCase();
+    if (clean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+      showToast('يرجى إدخال بريد إلكتروني صحيح.', 'error');
+      return;
+    }
+    try {
+      const updated = await storageService.updateAdminRecoveryEmail(currentUser.id, clean);
+      setCurrentUser(updated);
+      showToast(
+        clean ? 'تم حفظ بريد Google لاستعادة كلمة المرور بنجاح.' : 'تم إلغاء ربط بريد الاستعادة.',
+        'success'
+      );
+    } catch {
+      showToast('تعذر حفظ بريد الاستعادة حالياً.', 'error');
+    }
+  };
+
+  const handleLinkGoogleAccount = async () => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    try {
+      const identity = await signInWithGoogleForRecovery();
+      await signOutGoogle();
+      if (!identity.email || !identity.emailVerified) {
+        showToast('تعذر التحقق من بريد حساب Google.', 'error');
+        return;
+      }
+      const updated = await storageService.updateAdminRecoveryEmail(currentUser.id, identity.email);
+      setCurrentUser(updated);
+      showToast(`تم ربط حساب المدير ببريد Google: ${identity.email}`, 'success');
+    } catch (err: any) {
+      showToast(formatGoogleAuthError(err), 'error');
+    }
   };
 
   // User Authentication Handler
@@ -644,7 +751,13 @@ function MainApp() {
 
   // 2. If user is not logged in, show Login Modal
   if (!currentUser) {
-    return <LoginModal onLoginSuccess={handleLogin} />;
+    return (
+      <LoginModal
+        onLoginSuccess={handleLogin}
+        onRecoverAdminWithGoogle={handleRecoverAdminWithGoogle}
+        onResetAdminPasswordAfterGoogle={handleResetAdminPasswordAfterGoogle}
+      />
+    );
   }
 
   // Fallback if settings not yet loaded
@@ -831,6 +944,8 @@ function MainApp() {
                 onExportAllJson={() => storageService.exportAllData()}
                 onImportAllJson={handleImportJson}
                 onResetDemo={handleClearAllData}
+                onUpdateRecoveryEmail={handleUpdateAdminRecoveryEmail}
+                onLinkGoogleAccount={handleLinkGoogleAccount}
               />
             )}
           </>

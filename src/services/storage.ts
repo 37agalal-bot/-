@@ -41,8 +41,11 @@ export interface IStorageService {
   getUsers(): Promise<User[]>;
   getUserByUsername(username: string): Promise<User | null>;
   getUserById(id: string): Promise<User | null>;
+  getPrimaryAdmin(): Promise<User | null>;
   saveUser(user: User): Promise<void>;
   deleteUser(id: string): Promise<void>;
+  resetAdminPasswordByGoogle(adminId: string, passwordHash: string, salt: string, verifiedEmail: string): Promise<User>;
+  updateAdminRecoveryEmail(adminId: string, recoveryEmail: string): Promise<User>;
 
   // Customers
   getCustomers(): Promise<Customer[]>;
@@ -231,6 +234,9 @@ function normalizeUserForDb(user: User): Record<string, any> {
     lastLoginAt: user.lastLoginAt,
     mustChangePassword: Boolean(user.mustChangePassword),
     status: user.status === 'suspended' ? 'suspended' : 'active',
+    recoveryEmail: user.recoveryEmail
+      ? user.recoveryEmail.trim().toLowerCase().slice(0, 160)
+      : undefined,
   });
 }
 
@@ -391,6 +397,21 @@ class FirestoreStorageService implements IStorageService {
     }
   }
 
+  public async getPrimaryAdmin(): Promise<User | null> {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.USERS),
+        where('role', '==', 'admin'),
+        limit(1)
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) return null;
+      return snap.docs[0].data() as User;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.USERS);
+    }
+  }
+
   public async saveUser(user: User): Promise<void> {
     const normalized = normalizeUserForDb(user);
     try {
@@ -406,6 +427,94 @@ class FirestoreStorageService implements IStorageService {
       await deleteDoc(doc(db, COLLECTIONS.USERS, safeId));
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.USERS}/${safeId}`);
+    }
+  }
+
+  public async resetAdminPasswordByGoogle(
+    adminId: string,
+    passwordHash: string,
+    salt: string,
+    verifiedEmail: string
+  ): Promise<User> {
+    const safeId = sanitizeId(adminId, 'admin');
+    try {
+      const snap = await getDoc(doc(db, COLLECTIONS.USERS, safeId));
+      if (!snap.exists()) {
+        throw new Error('لم يتم العثور على حساب مدير الموقع.');
+      }
+      const existing = snap.data() as User;
+      if (existing.role !== 'admin') {
+        throw new Error('الحساب المحدد ليس حساب مدير موقع.');
+      }
+      const updated: User = {
+        ...existing,
+        passwordHash,
+        salt,
+        mustChangePassword: false,
+        recoveryEmail: verifiedEmail.trim().toLowerCase().slice(0, 160),
+      };
+      const normalized = normalizeUserForDb(updated);
+      const now = new Date().toISOString();
+      const auditEntry: AuditLog = {
+        id: `aud_rec_${Date.now()}`,
+        timestamp: now,
+        userId: safeId,
+        userName: updated.name || 'المدير العام',
+        action: 'password_change',
+        entityType: 'user',
+        entityId: safeId,
+        details: `إعادة تعيين كلمة مرور المدير عبر حساب Google الموثق (${updated.recoveryEmail})`.slice(0, 1000),
+      };
+      const batch = writeBatch(db);
+      batch.set(doc(db, COLLECTIONS.USERS, safeId), normalized);
+      batch.set(doc(db, COLLECTIONS.AUDIT, auditEntry.id), stripUndefined(auditEntry));
+      await batch.commit();
+      return updated;
+    } catch (error) {
+      if (error instanceof Error && (error.message.includes('لم يتم العثور') || error.message.includes('ليس حساب'))) {
+        throw error;
+      }
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.USERS}/${safeId}`);
+    }
+  }
+
+  public async updateAdminRecoveryEmail(adminId: string, recoveryEmail: string): Promise<User> {
+    const safeId = sanitizeId(adminId, 'admin');
+    const cleanEmail = recoveryEmail.trim().toLowerCase().slice(0, 160);
+    try {
+      const snap = await getDoc(doc(db, COLLECTIONS.USERS, safeId));
+      if (!snap.exists()) {
+        throw new Error('لم يتم العثور على حساب مدير الموقع.');
+      }
+      const existing = snap.data() as User;
+      const updated: User = {
+        ...existing,
+        recoveryEmail: cleanEmail || undefined,
+      };
+      const normalized = normalizeUserForDb(updated);
+      const now = new Date().toISOString();
+      const auditEntry: AuditLog = {
+        id: `aud_recemail_${Date.now()}`,
+        timestamp: now,
+        userId: safeId,
+        userName: updated.name || 'المدير العام',
+        action: 'update',
+        entityType: 'user',
+        entityId: safeId,
+        details: cleanEmail
+          ? `تحديث بريد Google لاستعادة كلمة مرور المدير إلى: ${cleanEmail}`.slice(0, 1000)
+          : 'إلغاء ربط بريد Google لاستعادة كلمة المرور',
+      };
+      const batch = writeBatch(db);
+      batch.set(doc(db, COLLECTIONS.USERS, safeId), normalized);
+      batch.set(doc(db, COLLECTIONS.AUDIT, auditEntry.id), stripUndefined(auditEntry));
+      await batch.commit();
+      return updated;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('لم يتم العثور')) {
+        throw error;
+      }
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.USERS}/${safeId}`);
     }
   }
 

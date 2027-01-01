@@ -26,7 +26,8 @@
         "createdAt": { "type": "string", "maxLength": 64 },
         "lastLoginAt": { "type": "string", "maxLength": 64 },
         "mustChangePassword": { "type": "boolean" },
-        "status": { "type": "string", "enum": ["active", "suspended"] }
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "recoveryEmail": { "type": "string", "maxLength": 160 }
       },
       "required": ["id", "username", "passwordHash", "salt", "role", "name", "createdAt"]
     },

@@ -65,3 +65,42 @@ export async function testConnection(): Promise<boolean> {
     return true;
   }
 }
+
+export interface GoogleRecoveryIdentity {
+  email: string;
+  emailVerified: boolean;
+  uid: string;
+  displayName?: string | null;
+}
+
+/**
+ * Lazy-loads firebase/auth only when the admin requests Google password recovery
+ * or links a Google recovery account, keeping initial page load fast and safe in
+ * strict mobile in-app browsers.
+ */
+export async function signInWithGoogleForRecovery(): Promise<GoogleRecoveryIdentity> {
+  const { getAuth, GoogleAuthProvider, signInWithPopup } = await import('firebase/auth');
+  const auth = getAuth(app);
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const result = await signInWithPopup(auth, provider);
+  const user = result.user;
+  return {
+    email: (user.email || '').trim().toLowerCase(),
+    emailVerified: Boolean(user.emailVerified),
+    uid: user.uid,
+    displayName: user.displayName,
+  };
+}
+
+export async function signOutGoogle(): Promise<void> {
+  try {
+    const { getAuth, signOut } = await import('firebase/auth');
+    const auth = getAuth(app);
+    if (auth.currentUser) {
+      await signOut(auth);
+    }
+  } catch {
+    // Ignore sign-out errors during cleanup
+  }
+}
