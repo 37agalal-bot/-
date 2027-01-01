@@ -17,9 +17,11 @@ import {
   Plus,
   UserCheck,
   ShieldCheck,
+  ShoppingBag,
 } from 'lucide-react';
-import { User, LoginNotification } from '../types/index.ts';
+import { User, AppNotification } from '../types/index.ts';
 import { formatDateDMY, formatCurrency } from '../utils/calculations.ts';
+import { formatNotificationTime } from '../utils/notifications.ts';
 import { ar } from '../i18n/ar.ts';
 
 interface AppShellProps {
@@ -30,8 +32,10 @@ interface AppShellProps {
   onLogout: () => void;
   onChangePasswordClick: () => void;
   onAuditLogClick: () => void;
-  notifications: LoginNotification[];
+  notifications: AppNotification[];
   onMarkNotificationsRead: () => void;
+  onMarkSingleNotificationRead?: (id: string) => void;
+  onViewAllNotifications?: () => void;
   todayCashDrawer: number;
   currency: string;
   selectedDate: string;
@@ -69,6 +73,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   onAuditLogClick,
   notifications,
   onMarkNotificationsRead,
+  onMarkSingleNotificationRead,
+  onViewAllNotifications,
   todayCashDrawer,
   currency,
   selectedDate,
@@ -205,84 +211,172 @@ export const AppShell: React.FC<AppShellProps> = ({
           {/* End: Compact User & Utility Actions */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {isAdmin && (
-              <>
-                <button
-                  type="button"
-                  onClick={onAuditLogClick}
-                  title={ar.nav.auditLog}
-                  aria-label={ar.nav.auditLog}
-                  className="w-9 h-9 rounded-xl bg-[#EEF2F8] hover:bg-[#F2EBF7] text-[#4B5870] hover:text-[#7C4BA0] flex items-center justify-center cursor-pointer transition-colors"
+              <button
+                type="button"
+                onClick={onAuditLogClick}
+                title={ar.nav.auditLog}
+                aria-label={ar.nav.auditLog}
+                className="w-9 h-9 rounded-xl bg-[#EEF2F8] hover:bg-[#F2EBF7] text-[#4B5870] hover:text-[#7C4BA0] flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <History className="w-4 h-4" />
+              </button>
+            )}
+
+            <div className="relative" ref={notifRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextOpen = !notificationsOpen;
+                  setNotificationsOpen(nextOpen);
+                  if (isAdmin && nextOpen && unreadCount > 0) {
+                    onMarkNotificationsRead();
+                  }
+                }}
+                title="الإشعارات"
+                aria-label="الإشعارات"
+                className={`relative w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
+                  unreadCount > 0
+                    ? 'bg-[#E7F4FA] text-[#2596C4] hover:bg-[#D5ECF7]'
+                    : 'bg-[#EEF2F8] hover:bg-[#E7F4FA] text-[#4B5870] hover:text-[#2596C4]'
+                }`}
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -left-1 min-w-[18px] h-[18px] px-1 bg-[#C43D4B] text-white rounded-full text-[10px] font-bold flex items-center justify-center num-tabular">
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {notificationsOpen && (
+                <div
+                  className="surface-modal fixed sm:absolute left-3 right-3 sm:left-0 sm:right-auto top-[64px] sm:top-auto sm:mt-2 sm:w-80 rounded-2xl py-3 z-50 page-enter"
+                  onClick={e => e.stopPropagation()}
                 >
-                  <History className="w-4 h-4" />
-                </button>
-
-                <div className="relative" ref={notifRef}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNotificationsOpen(v => !v);
-                      if (!notificationsOpen && unreadCount > 0) onMarkNotificationsRead();
-                    }}
-                    title="الإشعارات"
-                    aria-label="الإشعارات"
-                    className="relative w-9 h-9 rounded-xl bg-[#EEF2F8] hover:bg-[#E7F4FA] text-[#4B5870] hover:text-[#2596C4] flex items-center justify-center cursor-pointer transition-colors"
-                  >
-                    <Bell className="w-4 h-4" />
+                  <div className="px-4 pb-2 flex items-center justify-between gap-2">
+                    <span className="font-bold text-xs text-[#162033]">
+                      {isAdmin ? ar.audit.notificationsTitle : ar.audit.customerNotificationsTitle}
+                    </span>
                     {unreadCount > 0 && (
-                      <span className="absolute -top-1 -left-1 min-w-[18px] h-[18px] px-1 bg-[#C43D4B] text-white rounded-full text-[10px] font-bold flex items-center justify-center">
-                        {unreadCount}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={onMarkNotificationsRead}
+                        className="text-[11px] font-semibold text-[#2596C4] hover:underline cursor-pointer"
+                      >
+                        {ar.audit.markAllRead}
+                      </button>
                     )}
-                  </button>
-
-                  {notificationsOpen && (
-                    <div
-                      className="surface-modal absolute left-0 mt-2 w-72 sm:w-80 rounded-2xl py-3 z-50 page-enter"
-                      onClick={e => e.stopPropagation()}
-                    >
-                      <div className="px-4 pb-2 flex items-center justify-between">
-                        <span className="font-bold text-xs text-[#162033]">{ar.audit.notificationsTitle}</span>
-                        {notifications.length > 0 && (
+                  </div>
+                  <div className="max-h-72 overflow-y-auto px-2 space-y-1">
+                    {notifications.length === 0 ? (
+                      <p className="p-4 text-center text-xs text-[#6E7E96]">
+                        {isAdmin ? ar.audit.noNotifications : ar.audit.noCustomerNotifications}
+                      </p>
+                    ) : isAdmin ? (
+                      notifications.slice(0, 10).map(n => (
+                        <div
+                          key={n.id}
+                          className={`p-2.5 rounded-xl text-xs flex items-start gap-2.5 ${
+                            !n.read ? 'bg-[#E7F4FA]' : 'bg-[#F8FAFD]'
+                          }`}
+                        >
+                          <div className="w-7 h-7 rounded-lg bg-white text-[#2596C4] flex items-center justify-center shrink-0">
+                            <UserCheck className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[#162033] font-medium truncate">
+                              دخول العميل: <strong>{n.userName}</strong>
+                            </p>
+                            <p className="text-[11px] text-[#6E7E96] mt-0.5 num-tabular">
+                              {formatNotificationTime(n.timestamp)}
+                            </p>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      notifications.slice(0, 10).map(n => {
+                        const isPayment = n.kind === 'collection_added';
+                        return (
                           <button
+                            key={n.id}
                             type="button"
-                            onClick={onMarkNotificationsRead}
-                            className="text-[11px] font-semibold text-[#2596C4] hover:underline cursor-pointer"
+                            onClick={() => {
+                              if (!n.read && onMarkSingleNotificationRead) {
+                                onMarkSingleNotificationRead(n.id);
+                              }
+                            }}
+                            className={`w-full text-right p-2.5 rounded-xl text-xs flex items-start gap-2.5 transition-colors cursor-pointer ${
+                              !n.read
+                                ? 'bg-[#E7F4FA] hover:bg-[#D9EEF8]'
+                                : 'bg-[#F8FAFD] hover:bg-[#EEF2F8]'
+                            }`}
                           >
-                            {ar.audit.markAllRead}
-                          </button>
-                        )}
-                      </div>
-                      <div className="max-h-64 overflow-y-auto px-2 space-y-1">
-                        {notifications.length === 0 ? (
-                          <p className="p-4 text-center text-xs text-[#6E7E96]">{ar.audit.noNotifications}</p>
-                        ) : (
-                          notifications.slice(0, 10).map(n => (
                             <div
-                              key={n.id}
-                              className={`p-2.5 rounded-xl text-xs flex items-start gap-2.5 ${
-                                !n.read ? 'bg-[#E7F4FA]' : 'bg-[#F8FAFD]'
+                              className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                                isPayment
+                                  ? 'bg-[#E8F6EE] text-[#115332]'
+                                  : 'bg-[#F2EBF7] text-[#7C4BA0]'
                               }`}
                             >
-                              <div className="w-7 h-7 rounded-lg bg-white text-[#2596C4] flex items-center justify-center shrink-0">
-                                <UserCheck className="w-3.5 h-3.5" />
+                              {isPayment ? (
+                                <Coins className="w-4 h-4" />
+                              ) : (
+                                <ShoppingBag className="w-4 h-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="text-[#162033] font-bold leading-snug">
+                                  {n.title || (isPayment ? 'دفعة سداد جديدة' : 'عملية بيع جديدة')}
+                                </p>
+                                {!n.read && (
+                                  <span className="w-2 h-2 rounded-full bg-[#2596C4] shrink-0 mt-1" />
+                                )}
                               </div>
-                              <div className="min-w-0 flex-1">
-                                <p className="text-[#162033] font-medium truncate">
-                                  دخول العميل: <strong>{n.userName}</strong>
+                              {n.message && (
+                                <p className="text-[11px] text-[#4B5870] mt-0.5 leading-relaxed line-clamp-2">
+                                  {n.message}
                                 </p>
-                                <p className="text-[11px] text-[#6E7E96] mt-0.5 num-tabular">
-                                  {formatDateDMY(n.timestamp)}
-                                </p>
+                              )}
+                              <div className="mt-1 flex items-center justify-between gap-2">
+                                <span className="text-[10px] text-[#6E7E96] num-tabular">
+                                  {formatNotificationTime(n.timestamp)}
+                                </span>
+                                {typeof n.amount === 'number' && n.amount > 0 && (
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-md num-tabular ${
+                                      isPayment
+                                        ? 'bg-[#E8F6EE] text-[#115332]'
+                                        : 'bg-white text-[#0D5473]'
+                                    }`}
+                                  >
+                                    {formatCurrency(n.amount, currency)}
+                                  </span>
+                                )}
                               </div>
                             </div>
-                          ))
-                        )}
-                      </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                  {!isAdmin && onViewAllNotifications && notifications.length > 0 && (
+                    <div className="px-3 pt-2 mt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNotificationsOpen(false);
+                          onViewAllNotifications();
+                        }}
+                        className="w-full h-9 rounded-xl bg-[#EEF2F8] hover:bg-[#E7F4FA] text-[#0D5473] text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        {ar.audit.viewAllNotifications}
+                      </button>
                     </div>
                   )}
                 </div>
-              </>
-            )}
+              )}
+            </div>
 
             <button
               type="button"

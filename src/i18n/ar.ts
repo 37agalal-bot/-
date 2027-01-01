@@ -221,8 +221,11 @@ export const ar = {
     details: 'تفاصيل العملية',
     emptyAudit: 'لا توجد سجلات تتبع حالياً.',
     notificationsTitle: 'إشعارات دخول العملاء',
+    customerNotificationsTitle: 'إشعارات حسابك',
     noNotifications: 'لا توجد إشعارات جديدة.',
+    noCustomerNotifications: 'لا توجد إشعارات لحسابك حتى الآن.',
     markAllRead: 'تحديد الكل كمقروء',
+    viewAllNotifications: 'عرض كل الإشعارات',
   },
 
   // Common & Feedback

@@ -175,13 +175,19 @@
     },
     "LoginNotification": {
       "title": "LoginNotification",
-      "description": "Admin notification recorded when a customer logs in.",
+      "description": "Notifications for admin (customer logins) and customers (new sales operations and payment collections added to their account).",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "customerId": { "type": "string", "maxLength": 128 },
         "userName": { "type": "string", "maxLength": 160 },
         "userRole": { "type": "string", "enum": ["admin", "customer"] },
+        "recipientRole": { "type": "string", "enum": ["admin", "customer"] },
+        "kind": { "type": "string", "enum": ["customer_login", "operation_added", "operations_batch_added", "collection_added"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 600 },
+        "amount": { "type": "number" },
+        "referenceId": { "type": "string", "maxLength": 128 },
         "timestamp": { "type": "string", "maxLength": 64 },
         "read": { "type": "boolean" },
         "ipOrDevice": { "type": "string", "maxLength": 200 }

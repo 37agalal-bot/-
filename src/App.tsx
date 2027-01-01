@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense, lazy } from 'react';
 import { AppShell } from './components/AppShell.tsx';
 import { LoginModal, GoogleRecoveryResult } from './components/LoginModal.tsx';
 import { FirstSetupScreen } from './components/FirstSetupScreen.tsx';
@@ -73,12 +73,14 @@ import {
   SupplierInvoice,
   DailyClosing,
   AuditLog,
+  AppNotification,
   LoginNotification,
   AppSettings,
   CustomerStatus,
 } from './types/index.ts';
 import { verifyPassword, generateSalt, hashPassword } from './utils/crypto.ts';
 import { toISODateString, calculateDailyClosing } from './utils/calculations.ts';
+import { showBrowserNotification } from './utils/notifications.ts';
 import { ar } from './i18n/ar.ts';
 
 const SESSION_USER_KEY = 'app_ledger_active_user_v2';
@@ -136,7 +138,9 @@ function MainApp() {
   const [closings, setClosings] = useState<DailyClosing[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [notifications, setNotifications] = useState<LoginNotification[]>([]);
+  const [customerNotifications, setCustomerNotifications] = useState<AppNotification[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const seenCustomerNotifIdsRef = useRef<Set<string> | null>(null);
 
   // View Navigation & Date State
   const [selectedDate, setSelectedDate] = useState<string>(toISODateString(new Date()));
@@ -144,6 +148,7 @@ function MainApp() {
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [connectionError, setConnectionError] = useState<string>('');
   const [quickAddOperationTrigger, setQuickAddOperationTrigger] = useState<boolean>(false);
+  const [customerNotifTabSignal, setCustomerNotifTabSignal] = useState<number>(0);
 
   // Modals State
   const [auditModalOpen, setAuditModalOpen] = useState(false);
@@ -234,25 +239,65 @@ function MainApp() {
     refreshAllData();
   }, [refreshAllData]);
 
-  // Request browser Notification permission safely on mount if supported
-  useEffect(() => {
+  // Quietly refresh only customer-visible ledger collections when a new real-time notification arrives
+  const refreshCustomerLedgerSilently = useCallback(async () => {
     try {
-      if (
-        typeof window !== 'undefined' &&
-        'Notification' in window &&
-        window.Notification &&
-        window.Notification.permission === 'default' &&
-        typeof window.Notification.requestPermission === 'function'
-      ) {
-        const res = window.Notification.requestPermission();
-        if (res && typeof res.catch === 'function') {
-          res.catch(() => {});
-        }
-      }
+      const [loadedCustomers, loadedOps, loadedCols] = await Promise.all([
+        storageService.getCustomers(),
+        storageService.getOperations(),
+        storageService.getCollections(),
+      ]);
+      setCustomers(loadedCustomers);
+      setOperations(loadedOps);
+      setCollections(loadedCols);
     } catch {
-      // Ignore Notification API errors in mobile/in-app webviews
+      // Non-fatal background sync error
     }
   }, []);
+
+  // Real-time customer account notifications via Firestore onSnapshot
+  useEffect(() => {
+    const isCustomer = currentUser?.role === 'customer' && Boolean(currentUser.customerId);
+    if (!isCustomer || !currentUser?.customerId) {
+      seenCustomerNotifIdsRef.current = null;
+      setCustomerNotifications([]);
+      return;
+    }
+
+    const customerId = currentUser.customerId;
+    seenCustomerNotifIdsRef.current = null;
+
+    const unsubscribe = storageService.subscribeCustomerNotifications(
+      customerId,
+      incoming => {
+        setCustomerNotifications(incoming);
+
+        if (seenCustomerNotifIdsRef.current === null) {
+          seenCustomerNotifIdsRef.current = new Set(incoming.map(n => n.id));
+          return;
+        }
+
+        const newlyArrived = incoming.filter(n => !seenCustomerNotifIdsRef.current!.has(n.id));
+        if (newlyArrived.length === 0) return;
+
+        newlyArrived.forEach(n => seenCustomerNotifIdsRef.current!.add(n.id));
+        const latest = newlyArrived[0];
+        const title = latest.title || 'تحديث جديد في حسابك';
+        const body = latest.message || 'تمت إضافة بيانات جديدة إلى حسابك.';
+
+        showToast(`${title}: ${body}`, 'info');
+        showBrowserNotification(title, body, latest.id);
+        refreshCustomerLedgerSilently();
+      },
+      err => {
+        console.warn('Customer real-time notification error:', err);
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [currentUser?.id, currentUser?.role, currentUser?.customerId, showToast, refreshCustomerLedgerSilently]);
 
   // Is day locked?
   const isDayClosed = useMemo(() => {
@@ -454,6 +499,8 @@ function MainApp() {
 
   const handleLogout = () => {
     safeRemoveSession();
+    seenCustomerNotifIdsRef.current = null;
+    setCustomerNotifications([]);
     setCurrentUser(null);
     setActiveTab('dashboard');
     showToast('تم تسجيل الخروج بنجاح.', 'info');
@@ -496,9 +543,27 @@ function MainApp() {
   // Save Operations
   const handleSaveOperation = async (op: Operation) => {
     if (!currentUser) return;
-    await storageService.saveOperation(op, currentUser.id, currentUser.name);
+    await storageService.saveOperation(op, currentUser.id, currentUser.name, settings?.currency || 'ج.م');
     await refreshAllData();
     showToast(ar.common.savedSuccessfully, 'success');
+  };
+
+  const handleSaveOperationsBatch = async (newOps: Operation[], newCustomers: Customer[]) => {
+    if (!currentUser) return;
+    const res = await storageService.saveOperationsBatch(
+      newOps,
+      newCustomers,
+      currentUser.id,
+      currentUser.name,
+      settings?.currency || 'ج.م'
+    );
+    await refreshAllData();
+    showToast(
+      `تم حفظ ${res.addedOperations} عملية بيع بنجاح${
+        res.addedCustomers > 0 ? ` وإنشاء ${res.addedCustomers} عميل جديد` : ''
+      }!`,
+      'success'
+    );
   };
 
   const handleDeleteOperation = async (id: string) => {
@@ -511,7 +576,7 @@ function MainApp() {
   // Save Collections
   const handleSaveCollection = async (col: Collection) => {
     if (!currentUser) return;
-    await storageService.saveCollection(col, currentUser.id, currentUser.name);
+    await storageService.saveCollection(col, currentUser.id, currentUser.name, settings?.currency || 'ج.م');
     await refreshAllData();
     showToast(ar.common.savedSuccessfully, 'success');
   };
@@ -701,11 +766,29 @@ function MainApp() {
     showToast('تمت استعادة كافة البيانات من ملف النسخة الاحتياطية بنجاح!', 'success');
   };
 
-  // Notifications mark read
+  // Notifications mark read (scoped by role/customer)
   const handleMarkNotificationsRead = async () => {
-    await storageService.markAllNotificationsAsRead();
+    if (!currentUser) return;
+    if (currentUser.role === 'customer' && currentUser.customerId) {
+      setCustomerNotifications(prev => prev.map(n => ({ ...n, read: true })));
+      await storageService.markAllNotificationsAsRead({
+        recipientRole: 'customer',
+        customerId: currentUser.customerId,
+      });
+      return;
+    }
+    await storageService.markAllNotificationsAsRead({ recipientRole: 'admin' });
     const updated = await storageService.getNotifications();
     setNotifications(updated);
+  };
+
+  const handleMarkSingleNotificationRead = async (id: string) => {
+    setCustomerNotifications(prev => prev.map(n => (n.id === id ? { ...n, read: true } : n)));
+    try {
+      await storageService.markNotificationAsRead(id);
+    } catch {
+      // ignore transient error
+    }
   };
 
   if (isLoading) {
@@ -786,8 +869,14 @@ function MainApp() {
       onLogout={handleLogout}
       onChangePasswordClick={() => setChangePasswordModalOpen(true)}
       onAuditLogClick={() => setAuditModalOpen(true)}
-      notifications={notifications}
+      notifications={currentUser.role === 'customer' ? customerNotifications : notifications}
       onMarkNotificationsRead={handleMarkNotificationsRead}
+      onMarkSingleNotificationRead={handleMarkSingleNotificationRead}
+      onViewAllNotifications={
+        currentUser.role === 'customer'
+          ? () => setCustomerNotifTabSignal(s => s + 1)
+          : undefined
+      }
       todayCashDrawer={selectedDateClosing.cashInDrawer}
       currency={currentSettings.currency}
       selectedDate={selectedDate}
@@ -801,6 +890,10 @@ function MainApp() {
               customer={customerRecord}
               operations={operations}
               collections={collections}
+              notifications={customerNotifications}
+              openNotificationsSignal={customerNotifTabSignal}
+              onMarkNotificationRead={handleMarkSingleNotificationRead}
+              onMarkAllNotificationsRead={handleMarkNotificationsRead}
               settings={currentSettings}
               currency={currentSettings.currency}
             />
@@ -843,6 +936,7 @@ function MainApp() {
                 autoOpenAdd={quickAddOperationTrigger}
                 onAutoOpenHandled={() => setQuickAddOperationTrigger(false)}
                 onSaveOperation={handleSaveOperation}
+                onSaveOperationsBatch={handleSaveOperationsBatch}
                 onDeleteOperation={handleDeleteOperation}
                 onAddNewCustomerQuick={handleQuickAddCustomer}
               />

@@ -17,10 +17,12 @@ import {
   FileSpreadsheet,
   Truck,
   Layers,
+  ClipboardPaste,
 } from 'lucide-react';
 import { Operation, Customer, User, OperationType, Collection, AppSettings } from '../types/index.ts';
 import { formatDateDMY, formatCurrency, formatNumber, calculateOperationTotal } from '../utils/calculations.ts';
 import { PrintPreviewModal } from './PrintPreviewModal.tsx';
+import { BulkPasteOperationsModal, BulkPasteOperationsPanel } from './BulkPasteOperationsModal.tsx';
 import { PrintDocumentData } from '../utils/printEngine.ts';
 import { exportDailySalesExcel } from '../utils/excelExport.ts';
 import { Button, SummaryCard, EmptyState, ConfirmDialog, PageHeader } from './ui/DesignSystem.tsx';
@@ -41,6 +43,7 @@ interface DailyOperationsSheetProps {
   autoOpenAdd?: boolean;
   onAutoOpenHandled?: () => void;
   onSaveOperation: (op: Operation) => Promise<void>;
+  onSaveOperationsBatch?: (newOps: Operation[], newCustomers: Customer[]) => Promise<void>;
   onDeleteOperation: (id: string) => Promise<void>;
   onAddNewCustomerQuick: (name: string, phone?: string) => Promise<Customer>;
 }
@@ -59,6 +62,7 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
   autoOpenAdd,
   onAutoOpenHandled,
   onSaveOperation,
+  onSaveOperationsBatch,
   onDeleteOperation,
   onAddNewCustomerQuick,
 }) => {
@@ -76,6 +80,8 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
 
   // Modals & loading
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [addMode, setAddMode] = useState<'single' | 'bulk'>('single');
+  const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [editingOperation, setEditingOperation] = useState<Operation | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
@@ -116,6 +122,7 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
 
   const handleOpenAdd = () => {
     setEditingOperation(null);
+    setAddMode('single');
     setFormRowNumber(nextRowNumber);
     setFormVehicle(vehicleOptions[0] || 'سيارة 1');
     const firstActive = customers.find(c => c.status !== 'suspended');
@@ -459,6 +466,18 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
               فاتورة A5
             </Button>
 
+            {onSaveOperationsBatch && (
+              <Button
+                variant="secondary"
+                size="md"
+                icon={ClipboardPaste}
+                disabled={isDayClosed && currentUser?.role !== 'admin'}
+                onClick={() => setIsBulkModalOpen(true)}
+              >
+                لصق جماعي
+              </Button>
+            )}
+
             <Button
               variant="primary"
               size="md"
@@ -732,12 +751,18 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
           onClick={() => setIsModalOpen(false)}
         >
           <div
-            className="surface-modal rounded-3xl max-w-xl w-full p-6 text-right max-h-[92vh] overflow-y-auto page-enter"
+            className={`surface-modal rounded-3xl w-full p-5 sm:p-6 text-right max-h-[92vh] overflow-y-auto page-enter transition-all ${
+              !editingOperation && addMode === 'bulk' ? 'max-w-4xl' : 'max-w-xl'
+            }`}
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-5">
               <h3 className="text-lg font-bold text-[#162033]">
-                {editingOperation ? ar.operations.editRow : ar.operations.addRow}
+                {editingOperation
+                  ? ar.operations.editRow
+                  : addMode === 'bulk'
+                  ? 'لصق بيانات بشكل جماعي'
+                  : ar.operations.addRow}
               </h3>
               <button
                 type="button"
@@ -749,14 +774,58 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
               </button>
             </div>
 
-            {formError && (
-              <div className="mb-4 p-3 rounded-xl bg-[#FCEEEF] text-[#89212C] text-xs font-semibold flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{formError}</span>
+            {/* Single Row vs Bulk Paste Switch (when adding new) */}
+            {!editingOperation && onSaveOperationsBatch && (
+              <div className="grid grid-cols-2 gap-1.5 p-1.5 bg-[#EEF2F8] rounded-2xl mb-5">
+                <button
+                  type="button"
+                  onClick={() => setAddMode('single')}
+                  className={`h-9 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                    addMode === 'single'
+                      ? 'bg-white text-[#0D5473] shadow-[0_2px_6px_rgba(22,32,51,0.06)]'
+                      : 'text-[#4B5870]'
+                  }`}
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>سطر واحد</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddMode('bulk')}
+                  className={`h-9 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                    addMode === 'bulk'
+                      ? 'bg-white text-[#4A2766] shadow-[0_2px_6px_rgba(22,32,51,0.06)]'
+                      : 'text-[#4B5870]'
+                  }`}
+                >
+                  <ClipboardPaste className="w-4 h-4" />
+                  <span>لصق جماعي</span>
+                </button>
               </div>
             )}
 
-            <form onSubmit={handleFormSubmit} className="space-y-4">
+            {!editingOperation && addMode === 'bulk' && onSaveOperationsBatch ? (
+              <BulkPasteOperationsPanel
+                customers={customers}
+                vehicleOptions={vehicleOptions}
+                startRowNumber={nextRowNumber}
+                selectedDate={selectedDate}
+                currency={currency}
+                currentUser={currentUser}
+                onSaveBatch={onSaveOperationsBatch}
+                onCancel={() => setIsModalOpen(false)}
+                onSuccessClose={() => setIsModalOpen(false)}
+              />
+            ) : (
+              <>
+                {formError && (
+                  <div className="mb-4 p-3 rounded-xl bg-[#FCEEEF] text-[#89212C] text-xs font-semibold flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{formError}</span>
+                  </div>
+                )}
+
+                <form onSubmit={handleFormSubmit} className="space-y-4">
               {/* Type Segmented Toggle */}
               <div className="grid grid-cols-2 gap-2 p-1.5 bg-[#EEF2F8] rounded-2xl">
                 <button
@@ -944,8 +1013,26 @@ export const DailyOperationsSheet: React.FC<DailyOperationsSheetProps> = ({
                 </Button>
               </div>
             </form>
+              </>
+            )}
           </div>
         </div>
+      )}
+
+      {/* Dedicated Bulk Paste Modal */}
+      {isBulkModalOpen && onSaveOperationsBatch && (
+        <BulkPasteOperationsModal
+          customers={customers}
+          vehicleOptions={vehicleOptions}
+          startRowNumber={nextRowNumber}
+          selectedDate={selectedDate}
+          currency={currency}
+          currentUser={currentUser}
+          onSaveBatch={onSaveOperationsBatch}
+          onCancel={() => setIsBulkModalOpen(false)}
+          onSuccessClose={() => setIsBulkModalOpen(false)}
+          onClose={() => setIsBulkModalOpen(false)}
+        />
       )}
 
       {/* Print Preview Modal */}

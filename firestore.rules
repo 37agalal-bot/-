@@ -190,11 +190,17 @@ service cloud.firestore {
 
     function isValidNotification(data) {
       return data.keys().hasAll(['id', 'userName', 'userRole', 'timestamp', 'read'])
-        && data.keys().hasOnly(['id', 'customerId', 'userName', 'userRole', 'timestamp', 'read', 'ipOrDevice'])
+        && data.keys().hasOnly(['id', 'customerId', 'userName', 'userRole', 'recipientRole', 'kind', 'title', 'message', 'amount', 'referenceId', 'timestamp', 'read', 'ipOrDevice'])
         && isValidId(data.id)
         && isOptStr(data, 'customerId', 128)
         && isStr(data.userName, 160)
         && data.userRole in ['admin', 'customer']
+        && (!('recipientRole' in data) || data.recipientRole in ['admin', 'customer'])
+        && (!('kind' in data) || data.kind in ['customer_login', 'operation_added', 'operations_batch_added', 'collection_added'])
+        && isOptStr(data, 'title', 160)
+        && isOptStr(data, 'message', 600)
+        && (!('amount' in data) || (isNum(data.amount) && data.amount >= 0))
+        && isOptStr(data, 'referenceId', 128)
         && isStr(data.timestamp, 64)
         && data.read is bool
         && isOptStr(data, 'ipOrDevice', 200);

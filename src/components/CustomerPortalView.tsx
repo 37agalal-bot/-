@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   FileText,
   Printer,
@@ -7,8 +7,19 @@ import {
   ShoppingBag,
   ShieldCheck,
   Download,
+  Bell,
+  BellRing,
+  CheckCheck,
+  ArrowLeft,
 } from 'lucide-react';
-import { Customer, Operation, Collection, User, AppSettings } from '../types/index.ts';
+import {
+  Customer,
+  Operation,
+  Collection,
+  User,
+  AppSettings,
+  AppNotification,
+} from '../types/index.ts';
 import {
   formatDateDMY,
   formatCurrency,
@@ -16,6 +27,12 @@ import {
   buildCustomerStatement,
   toISODateString,
 } from '../utils/calculations.ts';
+import {
+  BrowserNotifPermission,
+  formatNotificationTime,
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+} from '../utils/notifications.ts';
 import {
   captureDocumentAsPNG,
   printViaIsolatedIframe,
@@ -32,6 +49,10 @@ interface CustomerPortalViewProps {
   customer: Customer;
   operations: Operation[];
   collections: Collection[];
+  notifications: AppNotification[];
+  openNotificationsSignal?: number;
+  onMarkNotificationRead: (id: string) => void;
+  onMarkAllNotificationsRead: () => void;
   settings: AppSettings;
   currency: string;
 }
@@ -40,6 +61,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   customer,
   operations,
   collections,
+  notifications,
+  openNotificationsSignal = 0,
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
   settings,
   currency,
 }) => {
@@ -48,7 +73,33 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
   const [statementToDate, setStatementToDate] = useState<string>(toISODateString(new Date()));
   const [isExportingImage, setIsExportingImage] = useState(false);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
-  const [activeTab, setActiveTab] = useState<'statement' | 'operations' | 'collections'>('statement');
+  const [activeTab, setActiveTab] = useState<'statement' | 'operations' | 'collections' | 'notifications'>('statement');
+  const [notifPermission, setNotifPermission] = useState<BrowserNotifPermission>(() =>
+    getBrowserNotificationPermission()
+  );
+
+  useEffect(() => {
+    if (openNotificationsSignal > 0) {
+      setActiveTab('notifications');
+    }
+  }, [openNotificationsSignal]);
+
+  const unreadNotifications = useMemo(
+    () => notifications.filter(n => !n.read),
+    [notifications]
+  );
+
+  const handleEnableBrowserNotifications = async () => {
+    const result = await requestBrowserNotificationPermission();
+    setNotifPermission(result);
+    if (result === 'granted') {
+      showToast('تم تفعيل إشعارات الجهاز بنجاح! ستصلك تنبيهات عند أي إضافة جديدة.', 'success');
+    } else if (result === 'denied') {
+      showToast('تم حظر الإشعارات من المتصفح. يمكنك تفعيلها من إعدادات الموقع في المتصفح.', 'info');
+    } else if (result === 'unsupported') {
+      showToast('متصفحك الحالي لا يدعم إشعارات الجهاز، وستصلك الإشعارات داخل الحساب مباشرة.', 'info');
+    }
+  };
 
   const customerOps = useMemo(
     () => operations.filter(o => o.customerId === customer.id).sort((a, b) => b.date.localeCompare(a.date)),
@@ -160,6 +211,24 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
             <ShieldCheck className="w-4 h-4 text-[#16834D]" />
             <span>{ar.portal.readOnlyNotice}</span>
           </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {notifPermission === 'default' && (
+              <button
+                type="button"
+                onClick={handleEnableBrowserNotifications}
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-[#E7F4FA] hover:bg-[#D5ECF7] text-[#0D5473] text-xs font-semibold cursor-pointer transition-colors"
+              >
+                <BellRing className="w-3.5 h-3.5 text-[#2596C4]" />
+                <span>تفعيل إشعارات الجهاز</span>
+              </button>
+            )}
+            {notifPermission === 'granted' && (
+              <span className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-[#E8F6EE] text-[#115332] text-xs font-semibold">
+                <BellRing className="w-3.5 h-3.5" />
+                <span>إشعارات الجهاز مفعّلة</span>
+              </span>
+            )}
+          </div>
         </div>
 
         <div className={`rounded-2xl px-6 py-4 text-center ${isDebit ? 'bg-[#FCEEEF]' : isCredit ? 'bg-[#E8F6EE]' : 'bg-[#EEF2F8]'}`}>
@@ -169,6 +238,44 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Unread Account Updates Banner */}
+      {unreadNotifications.length > 0 && activeTab !== 'notifications' && (
+        <div className="bg-[#E7F4FA] rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 page-enter">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[#2596C4] text-white flex items-center justify-center shrink-0">
+              <Bell className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-[#0D5473]">
+                {unreadNotifications.length === 1
+                  ? 'لديك إشعار جديد في حسابك'
+                  : `لديك ${unreadNotifications.length} إشعارات جديدة في حسابك`}
+              </p>
+              <p className="text-xs text-[#31556A] mt-0.5 truncate">
+                {unreadNotifications[0].title}
+                {unreadNotifications[0].message ? ` — ${unreadNotifications[0].message}` : ''}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setActiveTab('notifications')}
+            >
+              عرض الإشعارات
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onMarkAllNotificationsRead}
+            >
+              تحديد كمقروء
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Metrics */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -180,19 +287,25 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
       {/* Segmented Tabs */}
       <div className="inline-flex items-center gap-1 p-1.5 bg-[#EEF2F8] rounded-2xl overflow-x-auto max-w-full">
         {[
-          { id: 'statement', label: 'كشف الحساب A5' },
-          { id: 'operations', label: `المشتريات (${customerOps.length})` },
-          { id: 'collections', label: `المدفوعات (${customerCollections.length})` },
+          { id: 'statement', label: 'كشف الحساب A5', badge: 0 },
+          { id: 'operations', label: `المشتريات (${customerOps.length})`, badge: 0 },
+          { id: 'collections', label: `المدفوعات (${customerCollections.length})`, badge: 0 },
+          { id: 'notifications', label: 'الإشعارات', badge: unreadNotifications.length },
         ].map(tab => (
           <button
             key={tab.id}
             type="button"
-            onClick={() => setActiveTab(tab.id as 'statement' | 'operations' | 'collections')}
-            className={`px-4 h-9 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer transition-all ${
+            onClick={() => setActiveTab(tab.id as 'statement' | 'operations' | 'collections' | 'notifications')}
+            className={`px-4 h-9 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer transition-all inline-flex items-center gap-1.5 ${
               activeTab === tab.id ? 'bg-white text-[#0D5473] shadow-[0_2px_6px_rgba(22,32,51,0.06)]' : 'text-[#4B5870]'
             }`}
           >
-            {tab.label}
+            <span>{tab.label}</span>
+            {tab.badge > 0 && (
+              <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#C43D4B] text-white text-[10px] font-bold inline-flex items-center justify-center num-tabular">
+                {tab.badge > 99 ? '99+' : tab.badge}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -352,6 +465,129 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Tab 4: Customer Notifications */}
+      {activeTab === 'notifications' && (
+        <div className="space-y-4">
+          <div className="surface-card rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#E7F4FA] text-[#2596C4] flex items-center justify-center shrink-0">
+                <BellRing className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-[#162033]">سجل إشعارات حسابك</h2>
+                <p className="text-xs text-[#6E7E96] mt-0.5">
+                  {notifPermission === 'granted'
+                    ? 'إشعارات الجهاز مفعّلة وتصلك فور إضافة أي عملية أو دفعة جديدة.'
+                    : notifPermission === 'denied'
+                    ? 'إشعارات المتصفح محظورة حالياً؛ ستصلك التنبيهات المباشرة داخل هذه الصفحة.'
+                    : 'فعّل إشعارات الجهاز لتلقي تنبيه فوري عند إضافة أي عملية أو دفعة جديدة.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {notifPermission === 'default' && (
+                <Button variant="primary" size="sm" icon={BellRing} onClick={handleEnableBrowserNotifications}>
+                  تفعيل إشعارات الجهاز
+                </Button>
+              )}
+              {unreadNotifications.length > 0 && (
+                <Button variant="secondary" size="sm" icon={CheckCheck} onClick={onMarkAllNotificationsRead}>
+                  تحديد الكل كمقروء
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {notifications.length === 0 ? (
+              <div className="surface-card rounded-2xl overflow-hidden">
+                <EmptyState
+                  icon={Bell}
+                  title="لا توجد إشعارات حالياً"
+                  description="عند إضافة عمليات بيع أو دفعات سداد جديدة إلى حسابك ستظهر هنا فوراً."
+                  tone="blue"
+                />
+              </div>
+            ) : (
+              notifications.map(n => {
+                const isPayment = n.kind === 'collection_added';
+                return (
+                  <div
+                    key={n.id}
+                    onClick={() => {
+                      if (!n.read) onMarkNotificationRead(n.id);
+                    }}
+                    className={`rounded-2xl p-4 sm:p-5 flex items-start gap-3.5 transition-colors cursor-pointer ${
+                      !n.read
+                        ? 'bg-[#E7F4FA] hover:bg-[#D9EEF8]'
+                        : 'surface-card hover:bg-[#F8FAFD]'
+                    }`}
+                  >
+                    <div
+                      className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                        isPayment
+                          ? 'bg-[#E8F6EE] text-[#115332]'
+                          : 'bg-[#F2EBF7] text-[#7C4BA0]'
+                      }`}
+                    >
+                      {isPayment ? <Coins className="w-5 h-5" /> : <ShoppingBag className="w-5 h-5" />}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <p className="text-sm font-bold text-[#162033]">
+                            {n.title || (isPayment ? 'تم تسجيل دفعة سداد جديدة' : 'عملية بيع جديدة')}
+                          </p>
+                          {!n.read && (
+                            <span className="inline-block w-2 h-2 rounded-full bg-[#2596C4]" />
+                          )}
+                        </div>
+                        {typeof n.amount === 'number' && n.amount > 0 && (
+                          <span
+                            className={`text-xs font-bold px-2.5 py-1 rounded-lg num-tabular ${
+                              isPayment
+                                ? 'bg-[#E8F6EE] text-[#115332]'
+                                : 'bg-white text-[#0D5473]'
+                            }`}
+                          >
+                            {formatCurrency(n.amount, currency)}
+                          </span>
+                        )}
+                      </div>
+
+                      {n.message && (
+                        <p className="text-xs sm:text-sm text-[#4B5870] mt-1 leading-relaxed">
+                          {n.message}
+                        </p>
+                      )}
+
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-[#6E7E96] num-tabular">
+                          {formatNotificationTime(n.timestamp)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation();
+                            if (!n.read) onMarkNotificationRead(n.id);
+                            setActiveTab(isPayment ? 'collections' : 'operations');
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#2596C4] hover:underline cursor-pointer"
+                        >
+                          <span>{isPayment ? 'عرض في المدفوعات' : 'عرض في المشتريات'}</span>
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
       )}
     </div>

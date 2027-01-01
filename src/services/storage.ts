@@ -10,6 +10,7 @@ import {
   limit,
   orderBy,
   writeBatch,
+  onSnapshot,
 } from 'firebase/firestore';
 import { db, OperationType, handleFirestoreError } from '../firebase.ts';
 import {
@@ -21,11 +22,20 @@ import {
   SupplierInvoice,
   DailyClosing,
   AuditLog,
+  AppNotification,
   LoginNotification,
   AppSettings,
   CustomerStatus,
 } from '../types/index.ts';
 import { calculateCustomerBalance, calculateDailyClosing } from '../utils/calculations.ts';
+import {
+  buildBatchOperationsNotificationPayloads,
+  buildCollectionNotificationPayload,
+  buildOperationNotificationPayload,
+  isAdminNotification,
+  isCustomerNotification,
+  sortNotificationsDesc,
+} from '../utils/notifications.ts';
 
 /**
  * Storage Service Abstraction Layer
@@ -58,12 +68,19 @@ export interface IStorageService {
 
   // Operations
   getOperations(date?: string): Promise<Operation[]>;
-  saveOperation(operation: Operation, userId: string, userName: string): Promise<void>;
+  saveOperation(operation: Operation, userId: string, userName: string, currency?: string): Promise<void>;
+  saveOperationsBatch(
+    newOperations: Operation[],
+    newCustomers: Customer[],
+    userId: string,
+    userName: string,
+    currency?: string
+  ): Promise<{ addedOperations: number; addedCustomers: number }>;
   deleteOperation(id: string, userId: string, userName: string): Promise<void>;
 
   // Collections
   getCollections(date?: string): Promise<Collection[]>;
-  saveCollection(collection: Collection, userId: string, userName: string): Promise<void>;
+  saveCollection(collection: Collection, userId: string, userName: string, currency?: string): Promise<void>;
   deleteCollection(id: string, userId: string, userName: string): Promise<void>;
 
   // Expenses & Supplier Invoices
@@ -86,9 +103,15 @@ export interface IStorageService {
 
   // Notifications
   getNotifications(): Promise<LoginNotification[]>;
-  addNotification(notif: Omit<LoginNotification, 'id' | 'timestamp' | 'read'>): Promise<void>;
+  getCustomerNotifications(customerId: string): Promise<AppNotification[]>;
+  subscribeCustomerNotifications(
+    customerId: string,
+    onUpdate: (notifications: AppNotification[]) => void,
+    onError?: (error: unknown) => void
+  ): () => void;
+  addNotification(notif: Omit<AppNotification, 'id' | 'timestamp' | 'read'>): Promise<void>;
   markNotificationAsRead(id: string): Promise<void>;
-  markAllNotificationsAsRead(): Promise<void>;
+  markAllNotificationsAsRead(scope?: { recipientRole?: 'admin' | 'customer'; customerId?: string }): Promise<void>;
 
   // App Settings
   getSettings(): Promise<AppSettings>;
@@ -238,6 +261,30 @@ function normalizeUserForDb(user: User): Record<string, any> {
       ? user.recoveryEmail.trim().toLowerCase().slice(0, 160)
       : undefined,
   });
+}
+
+function buildNotificationDoc(
+  notif: Omit<AppNotification, 'id' | 'timestamp' | 'read'>,
+  prefix = 'notif'
+): { id: string; data: Record<string, any> } {
+  const id = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const validKinds = ['customer_login', 'operation_added', 'operations_batch_added', 'collection_added'];
+  const data = stripUndefined({
+    id,
+    customerId: notif.customerId ? sanitizeId(notif.customerId, 'cust') : undefined,
+    userName: String(notif.userName || '').slice(0, 160),
+    userRole: notif.userRole === 'admin' ? 'admin' : 'customer',
+    recipientRole: notif.recipientRole === 'customer' ? 'customer' : notif.recipientRole === 'admin' ? 'admin' : undefined,
+    kind: notif.kind && validKinds.includes(notif.kind) ? notif.kind : undefined,
+    title: notif.title ? String(notif.title).slice(0, 160) : undefined,
+    message: notif.message ? String(notif.message).slice(0, 600) : undefined,
+    amount: typeof notif.amount === 'number' && Number.isFinite(notif.amount) ? Math.max(0, notif.amount) : undefined,
+    referenceId: notif.referenceId ? String(notif.referenceId).slice(0, 128) : undefined,
+    timestamp: new Date().toISOString(),
+    read: false,
+    ipOrDevice: notif.ipOrDevice ? String(notif.ipOrDevice).slice(0, 200) : undefined,
+  });
+  return { id, data };
 }
 
 function safeSetLocal(key: string, value: string): void {
@@ -837,7 +884,12 @@ class FirestoreStorageService implements IStorageService {
     }
   }
 
-  public async saveOperation(operation: Operation, userId: string, userName: string): Promise<void> {
+  public async saveOperation(
+    operation: Operation,
+    userId: string,
+    userName: string,
+    currency = 'ج.م'
+  ): Promise<void> {
     const safeId = sanitizeId(operation.id, 'op');
     const payload = stripUndefined({
       ...operation,
@@ -864,7 +916,16 @@ class FirestoreStorageService implements IStorageService {
     const isNew = !prev || !prev.exists();
 
     try {
-      await setDoc(ref, payload);
+      const batch = writeBatch(db);
+      batch.set(ref, payload);
+      if (isNew) {
+        const notifPayload = buildOperationNotificationPayload(payload as Operation, currency);
+        if (notifPayload) {
+          const notifDoc = buildNotificationDoc(notifPayload, 'notif_c');
+          batch.set(doc(db, COLLECTIONS.NOTIFICATIONS, notifDoc.id), notifDoc.data);
+        }
+      }
+      await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.OPERATIONS}/${safeId}`);
     }
@@ -879,6 +940,80 @@ class FirestoreStorageService implements IStorageService {
       oldValue: !isNew ? truncateStr(JSON.stringify(prev.data())) : undefined,
       newValue: truncateStr(JSON.stringify(payload)),
     });
+  }
+
+  public async saveOperationsBatch(
+    newOperations: Operation[],
+    newCustomers: Customer[],
+    userId: string,
+    userName: string,
+    currency = 'ج.م'
+  ): Promise<{ addedOperations: number; addedCustomers: number }> {
+    const writeOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+    let addedCustomers = 0;
+    let addedOperations = 0;
+    const sanitizedOps: Operation[] = [];
+
+    for (const cust of newCustomers) {
+      const normalized = normalizeCustomerForDb(cust);
+      writeOps.push(b => b.set(doc(db, COLLECTIONS.CUSTOMERS, normalized.id), normalized));
+      addedCustomers++;
+    }
+
+    for (const op of newOperations) {
+      const safeId = sanitizeId(op.id, 'op');
+      const payload = stripUndefined({
+        ...op,
+        id: safeId,
+        rowNumber: Number(op.rowNumber) || 0,
+        cartVehicle: String(op.cartVehicle || '').slice(0, 80),
+        customerId: sanitizeId(op.customerId, 'cust'),
+        customerName: String(op.customerName || '').slice(0, 160),
+        description: String(op.description || '').slice(0, 300),
+        notes: op.notes ? String(op.notes).slice(0, 500) : undefined,
+        quantity: Math.max(0, Number(op.quantity) || 0),
+        price: Math.max(0, Number(op.price) || 0),
+        total: Math.max(0, Number(op.total) || 0),
+        type: op.type === 'cash' ? 'cash' : 'credit',
+        date: String(op.date || '').slice(0, 20),
+        time: String(op.time || '').slice(0, 20),
+        createdAt: op.createdAt || new Date().toISOString(),
+        createdByUserId: String(op.createdByUserId || userId).slice(0, 128),
+        createdByUserName: String(op.createdByUserName || userName).slice(0, 160),
+      });
+      sanitizedOps.push(payload as Operation);
+      writeOps.push(b => b.set(doc(db, COLLECTIONS.OPERATIONS, safeId), payload));
+      addedOperations++;
+    }
+
+    // Group notifications: 1 summary notification per affected customer
+    const notifPayloads = buildBatchOperationsNotificationPayloads(sanitizedOps, currency);
+    for (const np of notifPayloads) {
+      const notifDoc = buildNotificationDoc(np, 'notif_c');
+      writeOps.push(b => b.set(doc(db, COLLECTIONS.NOTIFICATIONS, notifDoc.id), notifDoc.data));
+    }
+
+    try {
+      if (writeOps.length > 0) {
+        await commitInChunks(writeOps, 300);
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, COLLECTIONS.OPERATIONS);
+    }
+
+    if (addedOperations > 0) {
+      const batchTotal = newOperations.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+      await this.safeAddAuditLog({
+        userId,
+        userName,
+        action: 'create',
+        entityType: 'operation',
+        entityId: 'bulk_paste',
+        details: `إضافة جماعية (لصق) لعدد ${addedOperations} عملية بيع بإجمالي ${Math.round(batchTotal * 100) / 100}${addedCustomers > 0 ? ` وإنشاء ${addedCustomers} عميل جديد` : ''}`.slice(0, 1000),
+      });
+    }
+
+    return { addedOperations, addedCustomers };
   }
 
   public async deleteOperation(id: string, userId: string, userName: string): Promise<void> {
@@ -918,7 +1053,12 @@ class FirestoreStorageService implements IStorageService {
     }
   }
 
-  public async saveCollection(col: Collection, userId: string, userName: string): Promise<void> {
+  public async saveCollection(
+    col: Collection,
+    userId: string,
+    userName: string,
+    currency = 'ج.م'
+  ): Promise<void> {
     const safeId = sanitizeId(col.id, 'col');
     const payload = stripUndefined({
       ...col,
@@ -940,7 +1080,16 @@ class FirestoreStorageService implements IStorageService {
     const isNew = !prev || !prev.exists();
 
     try {
-      await setDoc(ref, payload);
+      const batch = writeBatch(db);
+      batch.set(ref, payload);
+      if (isNew) {
+        const notifPayload = buildCollectionNotificationPayload(payload as Collection, currency);
+        if (notifPayload) {
+          const notifDoc = buildNotificationDoc(notifPayload, 'notif_c');
+          batch.set(doc(db, COLLECTIONS.NOTIFICATIONS, notifDoc.id), notifDoc.data);
+        }
+      }
+      await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.COLLECTIONS}/${safeId}`);
     }
@@ -1248,29 +1397,65 @@ class FirestoreStorageService implements IStorageService {
       const q = query(
         collection(db, COLLECTIONS.NOTIFICATIONS),
         orderBy('timestamp', 'desc'),
-        limit(50)
+        limit(120)
       );
       const snap = await getDocs(q);
-      return snap.docs.map(d => d.data() as LoginNotification);
+      return snap.docs
+        .map(d => d.data() as AppNotification)
+        .filter(isAdminNotification)
+        .slice(0, 50);
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, COLLECTIONS.NOTIFICATIONS);
     }
   }
 
-  public async addNotification(notif: Omit<LoginNotification, 'id' | 'timestamp' | 'read'>): Promise<void> {
-    const id = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const item = stripUndefined({
-      id,
-      customerId: notif.customerId ? sanitizeId(notif.customerId, 'cust') : undefined,
-      userName: String(notif.userName || '').slice(0, 160),
-      userRole: notif.userRole === 'admin' ? 'admin' : 'customer',
-      timestamp: new Date().toISOString(),
-      read: false,
-      ipOrDevice: notif.ipOrDevice ? String(notif.ipOrDevice).slice(0, 200) : undefined,
-    });
-
+  public async getCustomerNotifications(customerId: string): Promise<AppNotification[]> {
+    const safeCustId = sanitizeId(customerId, 'cust');
     try {
-      await setDoc(doc(db, COLLECTIONS.NOTIFICATIONS, id), item);
+      const q = query(
+        collection(db, COLLECTIONS.NOTIFICATIONS),
+        where('customerId', '==', safeCustId),
+        limit(60)
+      );
+      const snap = await getDocs(q);
+      return sortNotificationsDesc(
+        snap.docs.map(d => d.data() as AppNotification).filter(isCustomerNotification)
+      ).slice(0, 50);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.NOTIFICATIONS);
+    }
+  }
+
+  public subscribeCustomerNotifications(
+    customerId: string,
+    onUpdate: (notifications: AppNotification[]) => void,
+    onError?: (error: unknown) => void
+  ): () => void {
+    const safeCustId = sanitizeId(customerId, 'cust');
+    const q = query(
+      collection(db, COLLECTIONS.NOTIFICATIONS),
+      where('customerId', '==', safeCustId),
+      limit(60)
+    );
+    return onSnapshot(
+      q,
+      snap => {
+        const list = sortNotificationsDesc(
+          snap.docs.map(d => d.data() as AppNotification).filter(isCustomerNotification)
+        ).slice(0, 50);
+        onUpdate(list);
+      },
+      err => {
+        if (onError) onError(err);
+        else console.warn('Customer notifications listener warning:', err);
+      }
+    );
+  }
+
+  public async addNotification(notif: Omit<AppNotification, 'id' | 'timestamp' | 'read'>): Promise<void> {
+    const notifDoc = buildNotificationDoc(notif, notif.recipientRole === 'customer' ? 'notif_c' : 'notif');
+    try {
+      await setDoc(doc(db, COLLECTIONS.NOTIFICATIONS, notifDoc.id), notifDoc.data);
     } catch (error) {
       console.warn('Non-fatal notification error:', error);
     }
@@ -1284,19 +1469,39 @@ class FirestoreStorageService implements IStorageService {
     await setDoc(ref, { ...snap.data(), read: true });
   }
 
-  public async markAllNotificationsAsRead(): Promise<void> {
+  public async markAllNotificationsAsRead(
+    scope?: { recipientRole?: 'admin' | 'customer'; customerId?: string }
+  ): Promise<void> {
     try {
+      if (scope?.recipientRole === 'customer' && scope.customerId) {
+        const safeCustId = sanitizeId(scope.customerId, 'cust');
+        const q = query(
+          collection(db, COLLECTIONS.NOTIFICATIONS),
+          where('customerId', '==', safeCustId),
+          limit(60)
+        );
+        const snap = await getDocs(q);
+        const targets = snap.docs.filter(d => {
+          const data = d.data() as AppNotification;
+          return isCustomerNotification(data) && !data.read;
+        });
+        if (targets.length === 0) return;
+        const batch = writeBatch(db);
+        targets.forEach(d => batch.set(d.ref, { ...d.data(), read: true }));
+        await batch.commit();
+        return;
+      }
+
       const q = query(
         collection(db, COLLECTIONS.NOTIFICATIONS),
         where('read', '==', false),
-        limit(50)
+        limit(120)
       );
       const snap = await getDocs(q);
-      if (snap.empty) return;
+      const targets = snap.docs.filter(d => isAdminNotification(d.data() as AppNotification));
+      if (targets.length === 0) return;
       const batch = writeBatch(db);
-      snap.docs.forEach(d => {
-        batch.set(d.ref, { ...d.data(), read: true });
-      });
+      targets.forEach(d => batch.set(d.ref, { ...d.data(), read: true }));
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, COLLECTIONS.NOTIFICATIONS);

@@ -132,15 +132,31 @@ export interface AuditLog {
   newValue?: string;
 }
 
-export interface LoginNotification {
+export type NotificationRecipientRole = 'admin' | 'customer';
+
+export type NotificationKind =
+  | 'customer_login'
+  | 'operation_added'
+  | 'operations_batch_added'
+  | 'collection_added';
+
+export interface AppNotification {
   id: string;
   customerId?: string;
   userName: string;
   userRole: UserRole;
+  recipientRole?: NotificationRecipientRole; // 'admin' (legacy default) | 'customer'
+  kind?: NotificationKind; // 'customer_login' (legacy default) | customer data event
+  title?: string;
+  message?: string;
+  amount?: number;
+  referenceId?: string;
   timestamp: string;
   read: boolean;
   ipOrDevice?: string;
 }
+
+export type LoginNotification = AppNotification;
 
 export interface AppSettings {
   businessName: string;
