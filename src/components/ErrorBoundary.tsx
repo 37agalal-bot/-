@@ -51,6 +51,14 @@ export class ErrorBoundary extends React.Component<
             <p className="text-xs sm:text-sm text-[#5B6B84] mt-2 leading-relaxed">
               حدث خلل بسيط أثناء فتح التطبيق على هذا الجهاز. يرجى إعادة تحميل الصفحة أو التحقق من الاتصال بالإنترنت.
             </p>
+            {this.state.errorMessage && (
+              <p
+                className="mt-3 text-[11px] text-[#89212C] bg-[#FCEEEF] px-3 py-2 rounded-xl break-words"
+                dir="ltr"
+              >
+                {this.state.errorMessage.slice(0, 180)}
+              </p>
+            )}
             <button
               type="button"
               onClick={this.handleReload}

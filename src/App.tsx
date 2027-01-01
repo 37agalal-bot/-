@@ -1,21 +1,69 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, Suspense, lazy } from 'react';
 import { AppShell } from './components/AppShell.tsx';
-import { DashboardView } from './components/DashboardView.tsx';
-import { DailyOperationsSheet } from './components/DailyOperationsSheet.tsx';
-import { CollectionsView } from './components/CollectionsView.tsx';
-import { ExpensesView } from './components/ExpensesView.tsx';
-import { DailyClosingView } from './components/DailyClosingView.tsx';
-import { CustomersView } from './components/CustomersView.tsx';
-import { CustomerPortalView } from './components/CustomerPortalView.tsx';
-import { BackupSettingsView } from './components/BackupSettingsView.tsx';
-import { AuditLogModal } from './components/AuditLogModal.tsx';
 import { LoginModal } from './components/LoginModal.tsx';
 import { FirstSetupScreen } from './components/FirstSetupScreen.tsx';
-import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { ToastProvider, useToast } from './components/Toast.tsx';
 import { storageService } from './services/storage.ts';
 import { testConnection } from './firebase.ts';
 import { RefreshCw, WifiOff } from 'lucide-react';
+
+const DashboardView = lazy(() =>
+  import('./components/DashboardView.tsx').then(m => ({ default: m.DashboardView }))
+);
+const DailyOperationsSheet = lazy(() =>
+  import('./components/DailyOperationsSheet.tsx').then(m => ({ default: m.DailyOperationsSheet }))
+);
+const CollectionsView = lazy(() =>
+  import('./components/CollectionsView.tsx').then(m => ({ default: m.CollectionsView }))
+);
+const ExpensesView = lazy(() =>
+  import('./components/ExpensesView.tsx').then(m => ({ default: m.ExpensesView }))
+);
+const DailyClosingView = lazy(() =>
+  import('./components/DailyClosingView.tsx').then(m => ({ default: m.DailyClosingView }))
+);
+const CustomersView = lazy(() =>
+  import('./components/CustomersView.tsx').then(m => ({ default: m.CustomersView }))
+);
+const CustomerPortalView = lazy(() =>
+  import('./components/CustomerPortalView.tsx').then(m => ({ default: m.CustomerPortalView }))
+);
+const BackupSettingsView = lazy(() =>
+  import('./components/BackupSettingsView.tsx').then(m => ({ default: m.BackupSettingsView }))
+);
+const AuditLogModal = lazy(() =>
+  import('./components/AuditLogModal.tsx').then(m => ({ default: m.AuditLogModal }))
+);
+const ChangePasswordModal = lazy(() =>
+  import('./components/ChangePasswordModal.tsx').then(m => ({ default: m.ChangePasswordModal }))
+);
+
+function ViewFallback() {
+  return (
+    <div className="surface-card rounded-2xl p-10 flex flex-col items-center justify-center gap-3 text-[#5B6B84]">
+      <div className="w-8 h-8 rounded-xl bg-[#E7F4FA] animate-pulse" />
+      <p className="text-xs font-bold">جاري تحميل القسم...</p>
+    </div>
+  );
+}
+
+function withTimeout<T>(promise: Promise<T>, ms = 12000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error('timeout'));
+    }, ms);
+    promise.then(
+      val => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      err => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 import {
   User,
   Customer,
@@ -105,7 +153,7 @@ function MainApp() {
   const refreshAllData = useCallback(async (overrideUserId?: string) => {
     setConnectionError('');
     try {
-      const isSetup = await storageService.isSystemSetup();
+      const isSetup = await withTimeout(storageService.isSystemSetup(), 12000);
       setIsSystemSetup(isSetup);
 
       if (!isSetup) {
@@ -131,18 +179,21 @@ function MainApp() {
         loadedAudit,
         loadedNotifs,
         loadedSettings,
-      ] = await Promise.all([
-        storageService.getUsers(),
-        storageService.getCustomers(),
-        storageService.getOperations(),
-        storageService.getCollections(),
-        storageService.getExpenses(),
-        storageService.getInvoices(),
-        storageService.getAllClosings(),
-        storageService.getAuditLogs(),
-        storageService.getNotifications(),
-        storageService.getSettings(),
-      ]);
+      ] = await withTimeout(
+        Promise.all([
+          storageService.getUsers(),
+          storageService.getCustomers(),
+          storageService.getOperations(),
+          storageService.getCollections(),
+          storageService.getExpenses(),
+          storageService.getInvoices(),
+          storageService.getAllClosings(),
+          storageService.getAuditLogs(),
+          storageService.getNotifications(),
+          storageService.getSettings(),
+        ]),
+        15000
+      );
 
       setUsers(loadedUsers);
       setCustomers(loadedCustomers);
@@ -183,10 +234,23 @@ function MainApp() {
     refreshAllData();
   }, [refreshAllData]);
 
-  // Request browser Notification permission on mount if supported
+  // Request browser Notification permission safely on mount if supported
   useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission().catch(() => {});
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        window.Notification &&
+        window.Notification.permission === 'default' &&
+        typeof window.Notification.requestPermission === 'function'
+      ) {
+        const res = window.Notification.requestPermission();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore Notification API errors in mobile/in-app webviews
     }
   }, []);
 
@@ -548,7 +612,7 @@ function MainApp() {
     );
   }
 
-  if (connectionError && isSystemSetup === null) {
+  if (connectionError && !currentUser) {
     return (
       <div className="min-h-dvh bg-[#F4F6FB] flex items-center justify-center p-5" dir="rtl">
         <div className="surface-modal max-w-md w-full rounded-3xl p-7 text-center">
@@ -616,177 +680,179 @@ function MainApp() {
       selectedDate={selectedDate}
       onQuickAddOperation={handleQuickAddOperation}
     >
-      {currentUser.role === 'customer' ? (
-        customerRecord ? (
-          <CustomerPortalView
-            currentUser={currentUser}
-            customer={customerRecord}
-            operations={operations}
-            collections={collections}
-            settings={currentSettings}
-            currency={currentSettings.currency}
-          />
+      <Suspense fallback={<ViewFallback />}>
+        {currentUser.role === 'customer' ? (
+          customerRecord ? (
+            <CustomerPortalView
+              currentUser={currentUser}
+              customer={customerRecord}
+              operations={operations}
+              collections={collections}
+              settings={currentSettings}
+              currency={currentSettings.currency}
+            />
+          ) : (
+            <div className="surface-card p-8 text-center text-[#5B6B84] text-sm font-semibold">
+              لم يتم العثور على سجل العميل المرتبط بهذا الحساب أو تم حذفه.
+            </div>
+          )
         ) : (
-          <div className="surface-card p-8 text-center text-[#5B6B84] text-sm font-semibold">
-            لم يتم العثور على سجل العميل المرتبط بهذا الحساب أو تم حذفه.
-          </div>
-        )
-      ) : (
-        <>
-          {activeTab === 'dashboard' && (
-            <DashboardView
-              selectedDate={selectedDate}
-              setSelectedDate={setSelectedDate}
-              operations={operations}
-              collections={collections}
-              expenses={expenses}
-              invoices={invoices}
-              customers={customers}
-              closing={selectedDateClosing}
-              currency={currentSettings.currency}
-              businessName={currentSettings.businessName}
-              onNavigate={setActiveTab}
-              onQuickAddOperation={handleQuickAddOperation}
-            />
-          )}
+          <>
+            {activeTab === 'dashboard' && (
+              <DashboardView
+                selectedDate={selectedDate}
+                setSelectedDate={setSelectedDate}
+                operations={operations}
+                collections={collections}
+                expenses={expenses}
+                invoices={invoices}
+                customers={customers}
+                closing={selectedDateClosing}
+                currency={currentSettings.currency}
+                businessName={currentSettings.businessName}
+                onNavigate={setActiveTab}
+                onQuickAddOperation={handleQuickAddOperation}
+              />
+            )}
 
-          {activeTab === 'operations' && (
-            <DailyOperationsSheet
-              operations={operations.filter(o => o.date === selectedDate)}
-              allOperations={operations}
-              collections={collections}
-              customers={customers}
-              currentUser={currentUser}
-              selectedDate={selectedDate}
-              setSelectedDate={setSelectedDate}
-              isDayClosed={isDayClosed}
-              currency={currentSettings.currency}
-              settings={currentSettings}
-              autoOpenAdd={quickAddOperationTrigger}
-              onAutoOpenHandled={() => setQuickAddOperationTrigger(false)}
-              onSaveOperation={handleSaveOperation}
-              onDeleteOperation={handleDeleteOperation}
-              onAddNewCustomerQuick={handleQuickAddCustomer}
-            />
-          )}
+            {activeTab === 'operations' && (
+              <DailyOperationsSheet
+                operations={operations.filter(o => o.date === selectedDate)}
+                allOperations={operations}
+                collections={collections}
+                customers={customers}
+                currentUser={currentUser}
+                selectedDate={selectedDate}
+                setSelectedDate={setSelectedDate}
+                isDayClosed={isDayClosed}
+                currency={currentSettings.currency}
+                settings={currentSettings}
+                autoOpenAdd={quickAddOperationTrigger}
+                onAutoOpenHandled={() => setQuickAddOperationTrigger(false)}
+                onSaveOperation={handleSaveOperation}
+                onDeleteOperation={handleDeleteOperation}
+                onAddNewCustomerQuick={handleQuickAddCustomer}
+              />
+            )}
 
-          {activeTab === 'collections' && (
-            <CollectionsView
-              collections={collections}
-              customers={customers}
-              currentUser={currentUser}
-              selectedDate={selectedDate}
-              setSelectedDate={setSelectedDate}
-              currency={currentSettings.currency}
-              businessName={currentSettings.businessName}
-              onSaveCollection={handleSaveCollection}
-              onDeleteCollection={handleDeleteCollection}
-            />
-          )}
+            {activeTab === 'collections' && (
+              <CollectionsView
+                collections={collections}
+                customers={customers}
+                currentUser={currentUser}
+                selectedDate={selectedDate}
+                setSelectedDate={setSelectedDate}
+                currency={currentSettings.currency}
+                businessName={currentSettings.businessName}
+                onSaveCollection={handleSaveCollection}
+                onDeleteCollection={handleDeleteCollection}
+              />
+            )}
 
-          {activeTab === 'expenses' && (
-            <ExpensesView
-              mode="expenses"
-              expenses={expenses}
-              invoices={invoices}
-              currentUser={currentUser}
-              selectedDate={selectedDate}
-              setSelectedDate={setSelectedDate}
-              currency={currentSettings.currency}
-              expenseCategories={currentSettings.expenseCategories}
-              onSaveExpense={handleSaveExpense}
-              onDeleteExpense={handleDeleteExpense}
-              onSaveInvoice={handleSaveInvoice}
-              onDeleteInvoice={handleDeleteInvoice}
-            />
-          )}
+            {activeTab === 'expenses' && (
+              <ExpensesView
+                mode="expenses"
+                expenses={expenses}
+                invoices={invoices}
+                currentUser={currentUser}
+                selectedDate={selectedDate}
+                setSelectedDate={setSelectedDate}
+                currency={currentSettings.currency}
+                expenseCategories={currentSettings.expenseCategories}
+                onSaveExpense={handleSaveExpense}
+                onDeleteExpense={handleDeleteExpense}
+                onSaveInvoice={handleSaveInvoice}
+                onDeleteInvoice={handleDeleteInvoice}
+              />
+            )}
 
-          {activeTab === 'invoices' && (
-            <ExpensesView
-              mode="invoices"
-              expenses={expenses}
-              invoices={invoices}
-              currentUser={currentUser}
-              selectedDate={selectedDate}
-              setSelectedDate={setSelectedDate}
-              currency={currentSettings.currency}
-              expenseCategories={currentSettings.expenseCategories}
-              onSaveExpense={handleSaveExpense}
-              onDeleteExpense={handleDeleteExpense}
-              onSaveInvoice={handleSaveInvoice}
-              onDeleteInvoice={handleDeleteInvoice}
-            />
-          )}
+            {activeTab === 'invoices' && (
+              <ExpensesView
+                mode="invoices"
+                expenses={expenses}
+                invoices={invoices}
+                currentUser={currentUser}
+                selectedDate={selectedDate}
+                setSelectedDate={setSelectedDate}
+                currency={currentSettings.currency}
+                expenseCategories={currentSettings.expenseCategories}
+                onSaveExpense={handleSaveExpense}
+                onDeleteExpense={handleDeleteExpense}
+                onSaveInvoice={handleSaveInvoice}
+                onDeleteInvoice={handleDeleteInvoice}
+              />
+            )}
 
-          {(activeTab === 'reports' || activeTab === 'closing') && (
-            <DailyClosingView
-              selectedDate={selectedDate}
-              setSelectedDate={setSelectedDate}
-              operations={operations}
-              collections={collections}
-              expenses={expenses}
-              invoices={invoices}
-              closing={selectedDateClosing}
-              currentUser={currentUser}
-              currency={currentSettings.currency}
-              businessName={currentSettings.businessName}
-              onToggleDayClosing={handleToggleDayClosing}
-            />
-          )}
+            {(activeTab === 'reports' || activeTab === 'closing') && (
+              <DailyClosingView
+                selectedDate={selectedDate}
+                setSelectedDate={setSelectedDate}
+                operations={operations}
+                collections={collections}
+                expenses={expenses}
+                invoices={invoices}
+                closing={selectedDateClosing}
+                currentUser={currentUser}
+                currency={currentSettings.currency}
+                businessName={currentSettings.businessName}
+                onToggleDayClosing={handleToggleDayClosing}
+              />
+            )}
 
-          {activeTab === 'customers' && (
-            <CustomersView
-              customers={customers}
-              operations={operations}
-              collections={collections}
-              users={users}
-              currentUser={currentUser}
-              settings={currentSettings}
-              currency={currentSettings.currency}
-              onSaveCustomer={handleSaveCustomer}
-              onDeleteCustomer={handleDeleteCustomer}
-              onSaveCustomerCredentials={handleSaveCustomerCredentials}
-              onToggleStatus={handleToggleCustomerStatus}
-              onResetPassword={handleResetCustomerPassword}
-              onImportBatch={handleBatchImportCustomers}
-            />
-          )}
+            {activeTab === 'customers' && (
+              <CustomersView
+                customers={customers}
+                operations={operations}
+                collections={collections}
+                users={users}
+                currentUser={currentUser}
+                settings={currentSettings}
+                currency={currentSettings.currency}
+                onSaveCustomer={handleSaveCustomer}
+                onDeleteCustomer={handleDeleteCustomer}
+                onSaveCustomerCredentials={handleSaveCustomerCredentials}
+                onToggleStatus={handleToggleCustomerStatus}
+                onResetPassword={handleResetCustomerPassword}
+                onImportBatch={handleBatchImportCustomers}
+              />
+            )}
 
-          {activeTab === 'settings' && (
-            <BackupSettingsView
-              settings={currentSettings}
-              currentUser={currentUser}
-              operations={operations}
-              customers={customers}
-              collections={collections}
-              expenses={expenses}
-              invoices={invoices}
-              closings={closings}
-              onSaveSettings={handleSaveSettings}
-              onExportAllJson={() => storageService.exportAllData()}
-              onImportAllJson={handleImportJson}
-              onResetDemo={handleClearAllData}
-            />
-          )}
-        </>
-      )}
+            {activeTab === 'settings' && (
+              <BackupSettingsView
+                settings={currentSettings}
+                currentUser={currentUser}
+                operations={operations}
+                customers={customers}
+                collections={collections}
+                expenses={expenses}
+                invoices={invoices}
+                closings={closings}
+                onSaveSettings={handleSaveSettings}
+                onExportAllJson={() => storageService.exportAllData()}
+                onImportAllJson={handleImportJson}
+                onResetDemo={handleClearAllData}
+              />
+            )}
+          </>
+        )}
 
-      {/* Mandatory Password Change Modal */}
-      {(currentUser.mustChangePassword || changePasswordModalOpen) && (
-        <ChangePasswordModal
-          mustChange={currentUser.mustChangePassword ?? false}
-          onPasswordChange={handlePasswordChange}
-          onClose={() => setChangePasswordModalOpen(false)}
-        />
-      )}
+        {/* Mandatory Password Change Modal */}
+        {(currentUser.mustChangePassword || changePasswordModalOpen) && (
+          <ChangePasswordModal
+            mustChange={currentUser.mustChangePassword ?? false}
+            onPasswordChange={handlePasswordChange}
+            onClose={() => setChangePasswordModalOpen(false)}
+          />
+        )}
 
-      {/* Audit Log Modal */}
-      {auditModalOpen && (
-        <AuditLogModal
-          logs={auditLogs}
-          onClose={() => setAuditModalOpen(false)}
-        />
-      )}
+        {/* Audit Log Modal */}
+        {auditModalOpen && (
+          <AuditLogModal
+            logs={auditLogs}
+            onClose={() => setAuditModalOpen(false)}
+          />
+        )}
+      </Suspense>
     </AppShell>
   );
 }
